@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cortador-video
-Version:        0.4.0
+Version:        0.4.1
 Release:        1%{?dist}
 Summary:        Cortador de vídeo simples com exportação por GPU
 License:        LicenseRef-unspecified
@@ -51,6 +51,10 @@ install -Dm644 packaging/%{name}.svg %{buildroot}%{_datadir}/icons/hicolor/scala
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
 
 %changelog
+* Tue Dec 29 2026 Cortador de Vídeo <noreply@localhost> - 0.4.1-1
+- Escolha manual de codificação (GPU ou CPU) e diagnóstico quando a GPU não funciona
+- Preview em maior qualidade, ajustado ao tamanho da janela
+
 * Tue Dec 29 2026 Cortador de Vídeo <noreply@localhost> - 0.4.0-1
 - Barra de ferramentas com ícones e layout que se adapta a janelas pequenas
 - Recortar, girar, espelhar, resolução, volume, velocidade, repetir, estabilizar, imagem, texto e remover logo

@@ -12,8 +12,6 @@ use std::{
     },
 };
 
-pub const PREVIEW_H: u32 = 360;
-
 pub struct Media { pub path: PathBuf, pub dur: f64, pub fps: f64, pub src_w: u32, pub src_h: u32, pub has_audio: bool }
 
 pub fn probe(path: &Path) -> Result<Media, String> {

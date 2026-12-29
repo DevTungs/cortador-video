@@ -3,12 +3,13 @@ mod export;
 mod gpu;
 mod icons;
 mod media;
+mod scan;
 
 use edit::{Edit, ImageOv, Rect, Target, TextOv};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, ExternalPaths, FocusHandle, Focusable, ImageSource, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Render, RenderImage,
-    SharedString, Stateful, Window, WindowBounds, WindowOptions, canvas, div, img, prelude::*, px, rgb, size, svg,
+    ClipboardItem, SharedString, Stateful, Window, WindowBounds, WindowOptions, canvas, div, img, prelude::*, px, rgb, size, svg,
 };
 use gpu::{Backend, Codec, Gpus, enc_name};
 use media::{Media, Player};
@@ -63,11 +64,16 @@ struct Cutter {
     codec: Codec,
     copy: bool,
     muted: bool,
+    use_gpu: bool,
+    ph: u32, // altura do preview em pixels (acompanha o tamanho da janela)
     audio_only: bool,
     afmt: export::AFmt,
     edit: Edit,
     tool: Tool,
     settings: bool,
+    scan: Option<Vec<scan::Check>>,
+    scanning: bool,
+    show_scan: bool,
     editing_text: bool,
     crop_ratio: Option<f32>,
     pdrag: Option<PDrag>,
@@ -117,8 +123,8 @@ impl Cutter {
     fn new(cx: &mut Context<Self>, arg: Option<PathBuf>) -> Self {
         let this = Self {
             gpus: None, media: None, start: 0.0, end: 0.0, pos: 0.0, mode: Mode::Keep, fmt: Fmt::Mp4, codec: Codec::H264,
-            copy: false, muted: false, audio_only: false, afmt: export::AFmt::Mp3, edit: Edit::default(), tool: Tool::Trim,
-            settings: false, editing_text: false, crop_ratio: None, pdrag: None, drawing: None, pv: (640, 360),
+            copy: false, muted: false, use_gpu: true, ph: 720, audio_only: false, afmt: export::AFmt::Mp3, edit: Edit::default(), tool: Tool::Trim,
+            settings: false, scan: None, scanning: false, show_scan: false, editing_text: false, crop_ratio: None, pdrag: None, drawing: None, pv: (640, 360),
             view: Rc::new(Cell::new(Bounds::default())), frame: None, thumbs: vec![], drag: None, playing: None, play_ver: 0,
             load_ver: 0, inflight: false, pending: false, export: None, status: "Detectando GPU…".into(), focus: cx.focus_handle(),
         };
@@ -188,10 +194,10 @@ impl Cutter {
             if !ok { return }
             for i in 0..THUMBS {
                 let (m2, t) = (m.clone(), m.dur * (i as f64 + 0.5) / THUMBS as f64);
-                let bytes = cx.background_executor().spawn(async move { media::thumb(&m2.path, t, 96, 54) }).await;
+                let bytes = cx.background_executor().spawn(async move { media::thumb(&m2.path, t, 192, 108) }).await;
                 let alive = this.update(cx, |this, cx| {
                     if this.load_ver != ver { return false }
-                    this.thumbs[i] = bytes.and_then(|b| media::to_image(96, 54, b));
+                    this.thumbs[i] = bytes.and_then(|b| media::to_image(192, 108, b));
                     cx.notify();
                     true
                 }).unwrap_or(false);
@@ -214,7 +220,7 @@ impl Cutter {
     fn request_frame(&mut self, cx: &mut Context<Self>) {
         let Some(m) = self.media.clone() else { return };
         if self.inflight { self.pending = true; return }
-        let Some(g) = self.graph(&m, &format!("-2:{}", media::PREVIEW_H)) else { return };
+        let Some(g) = self.graph(&m, &format!("-2:{}:flags=lanczos", self.ph)) else { return };
         self.inflight = true;
         let (t, ver) = (self.pos, self.load_ver);
         cx.spawn(async move |this, cx| {
@@ -440,7 +446,7 @@ impl Cutter {
             return;
         }
         let job = export::Job {
-            input: m.path.clone(), output: out.clone(), segs, codec: self.codec, enc: g.encoder(self.codec).clone(),
+            input: m.path.clone(), output: out.clone(), segs, codec: self.codec, enc: self.encoder(&g),
             copy: self.copy && self.edit.is_default() && !self.audio_only, audio: self.audio_only.then_some(self.afmt),
             edit: self.edit.clone(), src: (m.src_w, m.src_h),
         };
@@ -468,12 +474,23 @@ impl Cutter {
         }).detach();
     }
 
+    /// Encoder escolhido: o de GPU detectado, ou CPU se o usuário preferiu (ou se não há GPU utilizável).
+    fn encoder(&self, g: &Gpus) -> gpu::Encoder {
+        let e = g.encoder(self.codec);
+        if self.use_gpu { e.clone() } else { gpu::Encoder { backend: Backend::Cpu, node: None } }
+    }
+
+    fn gpu_ok(&self) -> bool { self.gpus.as_ref().is_some_and(|g| g.encoder(self.codec).backend != Backend::Cpu) }
+
     fn gpu_label(&self) -> String {
         let Some(g) = &self.gpus else { return "Detectando GPU…".into() };
         let names = if g.list.is_empty() { "nenhuma GPU encontrada".to_string() } else { g.list.iter().map(|x| x.name.clone()).collect::<Vec<_>>().join(" + ") };
         let e = g.encoder(self.codec);
-        let how = if e.backend == Backend::Cpu { "CPU" } else { "GPU" };
-        format!("{names} → {} [{how}]", enc_name(e.backend, self.codec))
+        if e.backend == Backend::Cpu {
+            return format!("{names} → GPU indisponível, exporta com CPU (veja ⚙)");
+        }
+        if !self.use_gpu { return format!("{names} → exportando com CPU ({})", enc_name(Backend::Cpu, self.codec)) }
+        format!("{names} → {} [GPU]", enc_name(e.backend, self.codec))
     }
 
     // ---------- painéis de cada ferramenta ----------
@@ -594,7 +611,42 @@ impl Cutter {
         }
     }
 
+    fn run_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(g) = self.gpus.clone() else { return };
+        self.show_scan = true; self.scanning = true; cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { scan::run(&g) }).await;
+            this.update(cx, |t, cx| { t.scan = Some(r); t.scanning = false; cx.notify() }).ok();
+        }).detach();
+    }
+
+    fn scan_panel(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        use scan::Level;
+        let mut col = div().id("scan-panel").flex().flex_col().gap_2().p_3().rounded_md().bg(rgb(PANEL)).max_h(px(260.0)).overflow_y_scroll()
+            .child(div().flex().items_center().justify_between().child(label("Verificação do sistema"))
+                .child(div().flex().gap_1()
+                    .child(ibtn("scan-copy-all", "copy", "Copiar relatório", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                        if let Some(v) = &t.scan { cx.write_to_clipboard(ClipboardItem::new_string(scan::text(v))) }
+                    })))
+                    .child(ibtn("scan-again", "scan", "Verificar de novo", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.run_scan(cx))))));
+        if self.scanning { return col.child(div().text_sm().text_color(rgb(MUTED)).child("Verificando GPU, drivers e codecs…")) }
+        for (i, c) in self.scan.clone().unwrap_or_default().into_iter().enumerate() {
+            let color = match c.level { Level::Ok => 0x4ade80, Level::Warn => 0xfbbf24, Level::Bad => 0xf87171, Level::Info => 0x93c5fd };
+            let mut row = div().flex().flex_col().gap_1().child(div().text_sm().text_color(rgb(color)).child(c.title.clone()));
+            if !c.detail.is_empty() { row = row.child(div().text_xs().text_color(rgb(MUTED)).child(c.detail.clone())) }
+            if let Some(f) = c.fix.clone() {
+                let f2 = f.clone();
+                row = row.child(div().flex().items_start().gap_2()
+                    .child(div().flex_1().min_w_0().p_2().rounded_md().bg(rgb(0x0b1220)).text_xs().text_color(rgb(0xe6edf7)).child(f))
+                    .child(ibtn(("fix-copy", i), "copy", "", false).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(f2.clone()))))));
+            }
+            col = col.child(row);
+        }
+        col
+    }
+
     fn settings_panel(&mut self, has_audio: bool, cx: &mut Context<Self>) -> Div {
+        use gpui::ParentElement as _;
         use export::AFmt;
         let mut d = div().flex().flex_wrap().items_center().gap_3().p_3().rounded_md().bg(rgb(PANEL))
             .child(div().flex().items_center().gap_1().child(label("Saída"))
@@ -618,7 +670,23 @@ impl Cutter {
                 .opacity(if can_copy { 1.0 } else { 0.4 }).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.copy = !t.copy; cx.notify() })))
         };
         if !has_audio { d = d.child(div().text_xs().text_color(rgb(0xfbbf24)).child("sem faixa de áudio")) }
-        d
+        if !self.audio_only {
+            let ok = self.gpu_ok();
+            d = d.child(div().flex().items_center().gap_1().child(label("Codificar com"))
+                .child(chip("enc-gpu", "GPU", ok && self.use_gpu).opacity(if ok { 1.0 } else { 0.4 }).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { if t.gpu_ok() { t.use_gpu = true; cx.notify() } })))
+                .child(chip("enc-cpu", "CPU", !ok || !self.use_gpu).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.use_gpu = false; cx.notify() }))));
+        }
+        let mut col = div().flex().flex_col().gap_2().child(d);
+        if !self.audio_only && !self.gpu_ok() {
+            if let Some(g) = &self.gpus {
+                let mut why = div().flex().flex_col().gap_1().p_3().rounded_md().bg(rgb(PANEL)).text_xs().text_color(rgb(0xfbbf24))
+                    .child("Nenhum encoder de GPU funcionou neste computador, então a exportação usa a CPU. Motivos informados pelo ffmpeg:");
+                for n in g.notes.iter().take(6) { why = why.child(div().text_color(rgb(MUTED)).child(n.clone())) }
+                why = why.child(div().text_color(rgb(MUTED)).child("Dica: em Fedora/RPM Fusion, H.264/H.265 por VAAPI exigem o ffmpeg e o mesa-va-drivers (freeworld) do RPM Fusion; no Arch, o libva-mesa-driver."));
+                col = col.child(why);
+            }
+        }
+        col
     }
 }
 
@@ -663,6 +731,17 @@ impl Render for Cutter {
             .child(ibtn("reset", "reset", "Redefinir", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reset(cx))));
 
         // Preview + sobreposições
+        // O preview é renderizado no tamanho em que aparece (em pixels reais da tela), em degraus: 360/540/720p.
+        let want = {
+            let px_h = f32::from(self.view.get().size.height) * window.scale_factor();
+            if px_h <= 0.0 { self.ph } else if px_h <= 450.0 { 360 } else if px_h <= 630.0 { 540 } else { 720 }
+        };
+        if want != self.ph {
+            self.ph = want;
+            cx.spawn(async move |this, cx| {
+                this.update(cx, |this, cx| { this.stop_play(); this.request_frame(cx); cx.notify() }).ok();
+            }).detach();
+        }
         let (cx0, cy0, cw, ch) = self.content_rect();
         let o = self.view.get().origin;
         let (ox, oy) = (cx0 - f32::from(o.x), cy0 - f32::from(o.y));
@@ -724,6 +803,9 @@ impl Render for Cutter {
         let controls = div().flex().flex_wrap().items_center().gap_3()
             .child(ibtn("play", if self.playing.is_some() { "pause" } else { "play" }, "", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))))
             .child(div().flex_1().min_w(px(200.0)).child(panel))
+            .child(ibtn("scan", "scan", "", self.show_scan).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if this.show_scan { this.show_scan = false; cx.notify() } else if this.scan.is_none() { this.run_scan(cx) } else { this.show_scan = true; cx.notify() }
+            })))
             .child(ibtn("gear", "gear", "", self.settings).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.settings = !this.settings; cx.notify() })))
             .child(ibtn("save", "save", if exporting { "Exportando…" } else { "Salvar" }, !exporting).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.save(cx))));
 
@@ -734,6 +816,7 @@ impl Render for Cutter {
 
         let mut root = root.child(header).child(toolbar).child(pv).child(timeline).child(controls);
         if self.settings { root = root.child(self.settings_panel(m.has_audio, cx)) }
+        if self.show_scan { root = root.child(self.scan_panel(cx)) }
         root.child(status)
     }
 }

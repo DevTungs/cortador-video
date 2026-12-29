@@ -46,6 +46,8 @@ icons! {
     "al_l" => r#"<path d="M3 6h18M3 12h12M3 18h16"/>"#,
     "al_c" => r#"<path d="M3 6h18M6 12h12M4 18h16"/>"#,
     "al_r" => r#"<path d="M3 6h18M9 12h12M5 18h16"/>"#,
+    "scan" => r#"<circle cx="11" cy="11" r="7"/><path d="M21 21l-5-5"/>"#,
+    "copy" => r#"<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#,
     "trash" => r#"<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>"#,
 }
 
