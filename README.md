@@ -4,6 +4,7 @@ Editor de vídeo simples para Linux, só para **cortar e exportar** — inspirad
 Feito em Rust com [GPUI](https://gpui.rs); a exportação usa a GPU.
 
 - Linha do tempo com miniaturas, marcadores de início/fim, reprodução com áudio, volume e mudo e ajuste fino de ±0,1 s
+- Ferramentas: aparar, recortar, girar, espelhar, resolução, volume, velocidade, repetir, estabilizar, adicionar imagem, adicionar texto e remover logo — todas no PC, sem upload
 - **Manter seleção** ou **Remover seleção** (corta o miolo e junta as pontas)
 - **Exportar só o áudio** (MP3, M4A ou WAV), também com "Remover seleção"
 - Saída MP4, MKV ou MOV, H.264 ou H.265, ou **sem recodificação** (instantâneo, corta no keyframe)

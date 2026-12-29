@@ -16,8 +16,8 @@ pub struct Encoder { pub backend: Backend, pub node: Option<String> }
 #[derive(Clone, Debug)]
 pub struct Gpus { pub list: Vec<Gpu>, pub h264: Encoder, pub hevc: Encoder }
 
-/// Um jeito de rodar o ffmpeg: opções antes do `-i` (decode) e depois (filtro + codec).
-pub struct Attempt { pub pre: Vec<String>, pub post: Vec<String>, pub label: String }
+/// Um jeito de rodar o ffmpeg: opções antes do `-i` (decode), filtro final (`tail`, ex. hwupload) e codec.
+pub struct Attempt { pub pre: Vec<String>, pub tail: String, pub post: Vec<String>, pub label: String }
 
 impl Gpus {
     pub fn encoder(&self, c: Codec) -> &Encoder { if c == Codec::H264 { &self.h264 } else { &self.hevc } }
@@ -39,26 +39,26 @@ fn v(a: &[&str]) -> Vec<String> { a.iter().map(|s| s.to_string()).collect() }
 pub fn attempts(e: &Encoder, c: Codec) -> Vec<Attempt> {
     let n = enc_name(e.backend, c);
     let node = e.node.clone().unwrap_or_default();
-    let mk = |pre: Vec<String>, post: Vec<String>, what: &str| Attempt { pre, post, label: format!("{n} ({what})") };
+    let mk = |pre: Vec<String>, tail: &str, post: Vec<String>, what: &str| Attempt { pre, tail: tail.into(), post, label: format!("{n} ({what})") };
     match e.backend {
         Backend::Vaapi => vec![
-            mk(v(&["-hwaccel", "vaapi", "-hwaccel_device", &node, "-hwaccel_output_format", "vaapi"]),
+            mk(v(&["-hwaccel", "vaapi", "-hwaccel_device", &node, "-hwaccel_output_format", "vaapi"]), "",
                v(&["-c:v", n, "-qp", "22"]), "GPU decode+encode"),
-            mk(v(&["-init_hw_device", &format!("vaapi=va:{node}"), "-filter_hw_device", "va"]),
-               v(&["-vf", "format=nv12,hwupload", "-c:v", n, "-qp", "22"]), "GPU encode"),
+            mk(v(&["-init_hw_device", &format!("vaapi=va:{node}"), "-filter_hw_device", "va"]), "format=nv12,hwupload",
+               v(&["-c:v", n, "-qp", "22"]), "GPU encode"),
         ],
         Backend::Nvenc => {
             let q = ["-c:v", n, "-preset", "p5", "-rc", "vbr", "-cq", "23", "-b:v", "0"];
             vec![
-                mk(v(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]), v(&q), "GPU decode+encode"),
-                mk(vec![], [v(&["-vf", "format=yuv420p"]), v(&q)].concat(), "GPU encode"),
+                mk(v(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]), "", v(&q), "GPU decode+encode"),
+                mk(vec![], "format=yuv420p", v(&q), "GPU encode"),
             ]
         }
-        Backend::Amf => vec![mk(vec![],
-            v(&["-vf", "format=yuv420p", "-c:v", n, "-quality", "quality", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]), "GPU encode")],
-        Backend::Vulkan => vec![mk(v(&["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]),
-            v(&["-vf", "format=nv12,hwupload", "-c:v", n, "-qp", "23"]), "GPU encode")],
-        Backend::Cpu => vec![mk(vec![], v(&["-vf", "format=yuv420p", "-c:v", n, "-crf", "21", "-preset", "veryfast"]), "CPU")],
+        Backend::Amf => vec![mk(vec![], "format=yuv420p",
+            v(&["-c:v", n, "-quality", "quality", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]), "GPU encode")],
+        Backend::Vulkan => vec![mk(v(&["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]), "format=nv12,hwupload",
+            v(&["-c:v", n, "-qp", "23"]), "GPU encode")],
+        Backend::Cpu => vec![mk(vec![], "format=yuv420p", v(&["-c:v", n, "-crf", "21", "-preset", "veryfast"]), "CPU")],
     }
 }
 
@@ -67,7 +67,8 @@ fn works(e: &Encoder, c: Codec) -> bool {
     let a = attempts(e, c).pop().unwrap();
     Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin"]).args(&a.pre)
-        .args(["-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.3:r=10"]).args(&a.post)
+        .args(["-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.3:r=10"])
+        .args(if a.tail.is_empty() { vec![] } else { vec!["-vf", a.tail.as_str()] }).args(&a.post)
         .args(["-f", "null", "-"])
         .stdout(Stdio::null()).stderr(Stdio::null())
         .status().map(|s| s.success()).unwrap_or(false)
