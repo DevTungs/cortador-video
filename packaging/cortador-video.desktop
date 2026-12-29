@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Cortador de Vídeo
+GenericName=Editor de vídeo
+Comment=Corta vídeos e exporta usando a GPU (VAAPI, NVENC, AMF, Vulkan)
+Exec=cortador-video %f
+Icon=cortador-video
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/mp4;video/x-matroska;video/quicktime;video/webm;video/x-msvideo;video/mpeg;video/3gpp;
+Keywords=video;cortar;trim;cut;gpu;
