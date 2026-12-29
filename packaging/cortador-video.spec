@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cortador-video
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Cortador de vídeo simples com exportação por GPU
 License:        LicenseRef-unspecified
@@ -51,6 +51,9 @@ install -Dm644 packaging/%{name}.svg %{buildroot}%{_datadir}/icons/hicolor/scala
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
 
 %changelog
+* Tue Dec 29 2026 Cortador de Vídeo <noreply@localhost> - 0.3.0-1
+- Volume e mudo no preview
+
 * Tue Dec 29 2026 Cortador de Vídeo <noreply@localhost> - 0.2.0-1
 - Áudio na reprodução do preview
 - Exportar só o áudio (MP3, M4A, WAV)
