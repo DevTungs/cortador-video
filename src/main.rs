@@ -43,6 +43,8 @@ struct Cutter {
     fmt: Fmt,
     codec: Codec,
     copy: bool,
+    volume: u32, // %
+    muted: bool,
     audio_only: bool,
     afmt: export::AFmt,
     frame: Option<Arc<RenderImage>>,
@@ -74,7 +76,7 @@ impl Cutter {
     fn new(cx: &mut Context<Self>, arg: Option<PathBuf>) -> Self {
         let this = Self {
             gpus: None, media: None, start: 0.0, end: 0.0, pos: 0.0, mode: Mode::Keep, fmt: Fmt::Mp4, codec: Codec::H264,
-            copy: false, audio_only: false, afmt: export::AFmt::Mp3, frame: None, thumbs: vec![], drag: None, playing: None, play_gen: 0, load_gen: 0,
+            copy: false, volume: 100, muted: false, audio_only: false, afmt: export::AFmt::Mp3, frame: None, thumbs: vec![], drag: None, playing: None, play_gen: 0, load_gen: 0,
             inflight: false, pending: false, export: None, status: "Detectando GPU…".into(), focus: cx.focus_handle(),
         };
         cx.spawn(async move |this, cx| {
@@ -176,6 +178,14 @@ impl Cutter {
         cx.notify();
     }
 
+    /// Muda volume/mudo; se estiver tocando, recomeça do ponto atual com o novo volume.
+    fn set_audio(&mut self, volume: u32, muted: bool, cx: &mut Context<Self>) {
+        self.volume = volume.min(150);
+        self.muted = muted;
+        if self.playing.is_some() { self.stop_play(); self.toggle_play(cx) }
+        cx.notify();
+    }
+
     fn stop_play(&mut self) {
         self.play_gen += 1;
         if let Some(p) = self.playing.take() { p.player.kill() }
@@ -188,7 +198,7 @@ impl Cutter {
         let limit = if keep { self.end } else { m.dur };
         let mut t0 = self.pos;
         if (keep && (t0 < self.start || t0 >= self.end - 0.05)) || t0 >= m.dur - 0.05 { t0 = if keep { self.start } else { 0.0 } }
-        match media::play(&m.path, t0, m.w, m.h, m.has_audio.then_some(limit - t0)) {
+        match media::play(&m.path, t0, m.w, m.h, (m.has_audio && !self.muted && self.volume > 0).then_some((limit - t0, self.volume as f64 / 100.0))) {
             Err(e) => self.status = e.into(),
             Ok(player) => {
                 self.play_gen += 1;
@@ -412,7 +422,13 @@ impl Render for Cutter {
             .child(button("save", if exporting { "Exportando…" } else { "Salvar" }, !exporting).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.save(cx))));
 
         let frac = self.export.as_ref().map(|p| p.lock().unwrap().frac as f32);
-        let status = div().h(px(20.0)).flex().items_center().gap_3().text_xs().text_color(rgb(0x94a3b8))
+        let (vol, muted) = (self.volume, self.muted);
+        let volume = div().flex().items_center().gap_2().opacity(if m.has_audio { 1.0 } else { 0.4 })
+            .child(button("mute", if muted || vol == 0 { "Mudo" } else { "Som" }, muted || vol == 0).on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.set_audio(t.volume, !t.muted, cx))))
+            .child(button("vol-", "-", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.set_audio(t.volume.saturating_sub(10), false, cx))))
+            .child(div().w(px(44.0)).flex().justify_center().child(format!("{}%", if muted { 0 } else { vol })))
+            .child(button("vol+", "+", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.set_audio(t.volume + 10, false, cx))));
+        let status = div().h(px(32.0)).flex().items_center().gap_4().text_xs().text_color(rgb(0x94a3b8)).child(volume)
             .when_some(frac, |d, f| d.child(div().w(px(240.0)).h(px(8.0)).rounded_full().bg(rgb(PANEL)).child(div().h_full().w(px(240.0 * f.clamp(0.0, 1.0))).rounded_full().bg(rgb(ACCENT)))).child(format!("{:.0}%", f * 100.0)))
             .child(self.status.clone());
 

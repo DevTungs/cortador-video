@@ -90,16 +90,16 @@ fn audio_out() -> &'static str {
 }
 
 /// Decodifica em tempo real (`-re`) a partir de `t`; o chamador mata o processo ao parar.
-pub fn play(path: &Path, t: f64, w: u32, h: u32, audio: Option<f64>) -> Result<Player, String> {
+pub fn play(path: &Path, t: f64, w: u32, h: u32, audio: Option<(f64, f64)>) -> Result<Player, String> {
     let mut c = Command::new("ffmpeg");
     c.args(["-v", "error", "-nostdin", "-ss", &format!("{t:.3}"), "-re", "-i"]).arg(path)
         .args(["-an", "-vf", &format!("scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "bgra", "-"])
         .stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = c.spawn().map_err(|e| format!("ffmpeg não encontrado: {e}"))?;
-    // `audio` = duração a tocar; processo próprio, no mesmo ritmo (-re).
-    let audio = audio.and_then(|d| Command::new("ffmpeg")
+    // `audio` = (duração a tocar, volume 0..1.5); processo próprio, no mesmo ritmo (-re).
+    let audio = audio.and_then(|(d, vol)| Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-re", "-ss", &format!("{t:.3}"), "-t", &format!("{d:.3}"), "-i"]).arg(path)
-        .args(["-vn", "-map", "0:a:0", "-f", audio_out(), "-buffer_duration", "100", "default"])
+        .args(["-vn", "-map", "0:a:0", "-af", &format!("volume={vol:.2}"), "-f", audio_out(), "-buffer_duration", "100", "default"])
         .stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok());
     let mut out = child.stdout.take().unwrap();
     let (frame, count, done) = (Arc::new(Mutex::new(None)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
