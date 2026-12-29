@@ -43,6 +43,8 @@ struct Cutter {
     fmt: Fmt,
     codec: Codec,
     copy: bool,
+    audio_only: bool,
+    afmt: export::AFmt,
     frame: Option<Arc<RenderImage>>,
     thumbs: Vec<Option<Arc<RenderImage>>>,
     drag: Option<Drag>,
@@ -72,7 +74,7 @@ impl Cutter {
     fn new(cx: &mut Context<Self>, arg: Option<PathBuf>) -> Self {
         let this = Self {
             gpus: None, media: None, start: 0.0, end: 0.0, pos: 0.0, mode: Mode::Keep, fmt: Fmt::Mp4, codec: Codec::H264,
-            copy: false, frame: None, thumbs: vec![], drag: None, playing: None, play_gen: 0, load_gen: 0,
+            copy: false, audio_only: false, afmt: export::AFmt::Mp3, frame: None, thumbs: vec![], drag: None, playing: None, play_gen: 0, load_gen: 0,
             inflight: false, pending: false, export: None, status: "Detectando GPU…".into(), focus: cx.focus_handle(),
         };
         cx.spawn(async move |this, cx| {
@@ -186,7 +188,7 @@ impl Cutter {
         let limit = if keep { self.end } else { m.dur };
         let mut t0 = self.pos;
         if (keep && (t0 < self.start || t0 >= self.end - 0.05)) || t0 >= m.dur - 0.05 { t0 = if keep { self.start } else { 0.0 } }
-        match media::play(&m.path, t0, m.w, m.h) {
+        match media::play(&m.path, t0, m.w, m.h, m.has_audio.then_some(limit - t0)) {
             Err(e) => self.status = e.into(),
             Ok(player) => {
                 self.play_gen += 1;
@@ -237,7 +239,13 @@ impl Cutter {
         if self.export.is_some() { return }
         self.stop_play();
         let stem = m.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let name = format!("{stem}_cortado.{}", self.fmt.ext());
+        if self.audio_only && !m.has_audio {
+            self.status = "Este vídeo não tem faixa de áudio.".into();
+            cx.notify();
+            return;
+        }
+        let ext = if self.audio_only { self.afmt.ext() } else { self.fmt.ext() };
+        let name = format!("{stem}_cortado.{ext}");
         let dir = m.path.parent().unwrap_or(Path::new("/")).to_path_buf();
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn(async move |this, cx| {
@@ -257,7 +265,7 @@ impl Cutter {
             cx.notify();
             return;
         }
-        let job = export::Job { input: m.path.clone(), output: out.clone(), segs, codec: self.codec, enc: g.encoder(self.codec).clone(), copy: self.copy };
+        let job = export::Job { input: m.path.clone(), output: out.clone(), segs, codec: self.codec, enc: g.encoder(self.codec).clone(), copy: self.copy && !self.audio_only, audio: self.audio_only.then_some(self.afmt) };
         let prog = Arc::new(Mutex::new(export::Prog::default()));
         self.export = Some(prog.clone());
         self.status = "Exportando…".into();
@@ -378,16 +386,29 @@ impl Render for Cutter {
                 .child(button("rem", "Remover seleção", self.mode == Mode::Remove).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.mode = Mode::Remove; cx.notify() }))));
 
         let seg = |id: &'static str, l: &'static str, on: bool| button(id, l, on);
-        let row2 = div().flex().items_center().gap_5()
-            .child(div().flex().items_center().gap_1().child(div().text_xs().text_color(rgb(0x94a3b8)).mr_1().child("Formato"))
+        let label = |t: &'static str| div().text_xs().text_color(rgb(0x94a3b8)).mr_1().child(t);
+        let mut row2 = div().flex().items_center().gap_5()
+            .child(div().flex().items_center().gap_1().child(label("Saída"))
+                .child(seg("o-video", "Vídeo", !self.audio_only).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.audio_only = false; cx.notify() })))
+                .child(seg("o-audio", "Só áudio", self.audio_only).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.audio_only = true; cx.notify() }))));
+        row2 = if self.audio_only {
+            use export::AFmt;
+            row2.child(div().flex().items_center().gap_1().child(label("Formato"))
+                .child(seg("mp3", "MP3", self.afmt == AFmt::Mp3).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.afmt = AFmt::Mp3; cx.notify() })))
+                .child(seg("m4a", "M4A", self.afmt == AFmt::M4a).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.afmt = AFmt::M4a; cx.notify() })))
+                .child(seg("wav", "WAV", self.afmt == AFmt::Wav).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.afmt = AFmt::Wav; cx.notify() }))))
+        } else {
+            row2.child(div().flex().items_center().gap_1().child(label("Formato"))
                 .child(seg("mp4", "MP4", self.fmt == Fmt::Mp4).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.fmt = Fmt::Mp4; cx.notify() })))
                 .child(seg("mkv", "MKV", self.fmt == Fmt::Mkv).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.fmt = Fmt::Mkv; cx.notify() })))
                 .child(seg("mov", "MOV", self.fmt == Fmt::Mov).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.fmt = Fmt::Mov; cx.notify() }))))
-            .child(div().flex().items_center().gap_1().opacity(if self.copy { 0.4 } else { 1.0 }).child(div().text_xs().text_color(rgb(0x94a3b8)).mr_1().child("Codec"))
+            .child(div().flex().items_center().gap_1().opacity(if self.copy { 0.4 } else { 1.0 }).child(label("Codec"))
                 .child(seg("h264", "H.264", self.codec == Codec::H264).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.codec = Codec::H264; cx.notify() })))
                 .child(seg("h265", "H.265", self.codec == Codec::Hevc).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.codec = Codec::Hevc; cx.notify() }))))
             .child(seg("copy", "Sem recodificação (instantâneo, corta no keyframe)", self.copy).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.copy = !t.copy; cx.notify() })))
-            .child(div().flex_1())
+        };
+        let row2 = row2.child(div().flex_1())
+            .when(!m.has_audio, |d| d.child(div().text_xs().text_color(rgb(0xfbbf24)).child("sem faixa de áudio")))
             .child(button("save", if exporting { "Exportando…" } else { "Salvar" }, !exporting).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.save(cx))));
 
         let frac = self.export.as_ref().map(|p| p.lock().unwrap().frac as f32);

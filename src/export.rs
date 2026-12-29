@@ -7,6 +7,20 @@ use std::{
     sync::Mutex,
 };
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum AFmt { Mp3, M4a, Wav }
+impl AFmt {
+    pub fn ext(self) -> &'static str { match self { AFmt::Mp3 => "mp3", AFmt::M4a => "m4a", AFmt::Wav => "wav" } }
+    fn args(self) -> Vec<String> {
+        let a: &[&str] = match self {
+            AFmt::Mp3 => &["-c:a", "libmp3lame", "-q:a", "2"],
+            AFmt::M4a => &["-c:a", "aac", "-b:a", "192k"],
+            AFmt::Wav => &["-c:a", "pcm_s16le"],
+        };
+        a.iter().map(|s| s.to_string()).collect()
+    }
+}
+
 pub struct Job {
     pub input: PathBuf,
     pub output: PathBuf,
@@ -14,6 +28,7 @@ pub struct Job {
     pub codec: Codec,
     pub enc: Encoder,
     pub copy: bool, // sem recodificação
+    pub audio: Option<AFmt>, // Some = exporta só o áudio
 }
 
 #[derive(Default)]
@@ -22,6 +37,9 @@ pub struct Prog { pub frac: f64, pub done: Option<Result<String, String>> }
 fn ext(p: &Path) -> String { p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default() }
 
 fn attempts(job: &Job) -> Vec<Attempt> {
+    if let Some(f) = job.audio {
+        return vec![Attempt { pre: vec![], post: f.args(), label: format!("áudio {}", f.ext().to_uppercase()) }];
+    }
     if job.copy {
         return vec![Attempt { pre: vec![], post: ["-c", "copy", "-avoid_negative_ts", "make_zero"].map(String::from).into(), label: "cópia direta, sem recodificar".into() }];
     }
@@ -36,8 +54,9 @@ fn segment(job: &Job, a: &Attempt, s: f64, e: f64, out: &Path, report: &dyn Fn(f
     let mut c = Command::new("ffmpeg");
     c.args(["-y", "-hide_banner", "-v", "error", "-nostdin", "-progress", "pipe:1", "-nostats"]).args(&a.pre);
     c.args(["-ss", &format!("{s:.3}")]).arg("-i").arg(&job.input);
-    c.args(["-t", &format!("{:.3}", e - s), "-map", "0:v:0", "-map", "0:a:0?"]).args(&a.post);
-    if !job.copy {
+    c.args(["-t", &format!("{:.3}", e - s)]);
+    c.args(if job.audio.is_some() { vec!["-vn", "-map", "0:a:0"] } else { vec!["-map", "0:v:0", "-map", "0:a:0?"] }).args(&a.post);
+    if !job.copy && job.audio.is_none() {
         c.args(["-c:a", "aac", "-b:a", "192k"]);
         if job.codec == Codec::Hevc { c.args(["-tag:v", "hvc1"]); }
     }
@@ -113,13 +132,23 @@ mod tests {
         let prog = Mutex::new(Prog::default());
         for (name, segs, copy, want) in [("keep", vec![(1.0, 4.0)], false, 3.0), ("remove", vec![(0.0, 2.0), (4.0, 6.0)], false, 4.0), ("copy", vec![(1.0, 4.0)], true, 3.0)] {
             let output = d.join(format!("{name}.mp4"));
-            let job = Job { input: input.clone(), output: output.clone(), segs, codec: Codec::H264, enc: g.h264.clone(), copy };
+            let job = Job { input: input.clone(), output: output.clone(), segs, codec: Codec::H264, enc: g.h264.clone(), copy, audio: None };
             let how = run(&job, &prog).unwrap();
             eprintln!("{name}: {how} -> {:.2}s", dur(&output));
             assert!((dur(&output) - want).abs() < 0.5, "{name}");
             if g.h264.backend != Backend::Cpu && !copy { assert!(!how.contains("CPU"), "caiu para CPU: {how}") }
         }
         assert!(std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with('.')), "sobrou arquivo temporário");
+        for (f, want) in [(AFmt::Mp3, 3.0), (AFmt::M4a, 3.0), (AFmt::Wav, 3.0)] {
+            let output = d.join(format!("a.{}", f.ext()));
+            let job = Job { input: input.clone(), output: output.clone(), segs: vec![(1.0, 4.0)], codec: Codec::H264, enc: g.h264.clone(), copy: false, audio: Some(f) };
+            run(&job, &prog).unwrap();
+            assert!((dur(&output) - want).abs() < 0.3, "{}", f.ext());
+        }
+        let rem = d.join("rem.mp3");
+        let job = Job { input: input.clone(), output: rem.clone(), segs: vec![(0.0, 2.0), (4.0, 6.0)], codec: Codec::H264, enc: g.h264.clone(), copy: false, audio: Some(AFmt::Mp3) };
+        run(&job, &prog).unwrap();
+        assert!((dur(&rem) - 4.0).abs() < 0.3, "mp3 remover");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -13,7 +13,7 @@ use std::{
 
 const PREVIEW_H: f64 = 360.0;
 
-pub struct Media { pub path: PathBuf, pub dur: f64, pub fps: f64, pub w: u32, pub h: u32 }
+pub struct Media { pub path: PathBuf, pub dur: f64, pub fps: f64, pub w: u32, pub h: u32, pub has_audio: bool }
 
 /// Um frame em `t` (usado só por `grab`).
 fn ffmpeg_in(path: &Path, t: f64, w: u32, h: u32) -> Command {
@@ -41,8 +41,10 @@ pub fn probe(path: &Path) -> Result<Media, String> {
         let (a, b) = s.split_once('/')?;
         Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?)
     }).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(30.0);
+    let has_audio = Command::new("ffprobe").args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+        .arg(path).output().is_ok_and(|o| !o.stdout.is_empty());
     let even = |x: f64| ((x / 2.0).round() as u32).max(1) * 2;
-    Ok(Media { path: path.into(), dur, fps, w: even(w * PREVIEW_H / h), h: even(PREVIEW_H) })
+    Ok(Media { path: path.into(), dur, fps, w: even(w * PREVIEW_H / h), h: even(PREVIEW_H), has_audio })
 }
 
 /// Um frame BGRA no tempo `t`.
@@ -59,6 +61,7 @@ pub fn to_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
 
 pub struct Player {
     child: Child,
+    audio: Option<Child>, // ffmpeg separado: se o áudio falhar, o vídeo continua
     frame: Arc<Mutex<Option<Vec<u8>>>>,
     count: Arc<AtomicU64>,
     done: Arc<AtomicBool>,
@@ -68,16 +71,36 @@ impl Player {
     pub fn take_frame(&self) -> Option<Vec<u8>> { self.frame.lock().unwrap().take() }
     pub fn count(&self) -> u64 { self.count.load(Relaxed) }
     pub fn done(&self) -> bool { self.done.load(Relaxed) }
-    pub fn kill(mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+    pub fn kill(self) {} // o Drop mata os processos
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        for c in std::iter::once(&mut self.child).chain(self.audio.as_mut()) { let _ = c.kill(); let _ = c.wait(); }
+    }
+}
+
+/// Saída de áudio do ffmpeg: pulse (PipeWire/PulseAudio) se existir, senão alsa.
+fn audio_out() -> &'static str {
+    static OUT: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    OUT.get_or_init(|| {
+        let d = Command::new("ffmpeg").args(["-hide_banner", "-devices"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        if d.contains(" pulse ") || !d.contains(" alsa ") { "pulse" } else { "alsa" }
+    })
 }
 
 /// Decodifica em tempo real (`-re`) a partir de `t`; o chamador mata o processo ao parar.
-pub fn play(path: &Path, t: f64, w: u32, h: u32) -> Result<Player, String> {
+pub fn play(path: &Path, t: f64, w: u32, h: u32, audio: Option<f64>) -> Result<Player, String> {
     let mut c = Command::new("ffmpeg");
     c.args(["-v", "error", "-nostdin", "-ss", &format!("{t:.3}"), "-re", "-i"]).arg(path)
         .args(["-an", "-vf", &format!("scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "bgra", "-"])
         .stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = c.spawn().map_err(|e| format!("ffmpeg não encontrado: {e}"))?;
+    // `audio` = duração a tocar; processo próprio, no mesmo ritmo (-re).
+    let audio = audio.and_then(|d| Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-re", "-ss", &format!("{t:.3}"), "-t", &format!("{d:.3}"), "-i"]).arg(path)
+        .args(["-vn", "-map", "0:a:0", "-f", audio_out(), "-buffer_duration", "100", "default"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok());
     let mut out = child.stdout.take().unwrap();
     let (frame, count, done) = (Arc::new(Mutex::new(None)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
     let (f2, c2, d2) = (frame.clone(), count.clone(), done.clone());
@@ -89,5 +112,5 @@ pub fn play(path: &Path, t: f64, w: u32, h: u32) -> Result<Player, String> {
         }
         d2.store(true, Relaxed);
     });
-    Ok(Player { child, frame, count, done })
+    Ok(Player { child, audio, frame, count, done })
 }
