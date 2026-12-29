@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cortador-video
-Version:        0.4.1
+Version:        0.4.2
 Release:        1%{?dist}
 Summary:        Cortador de vídeo simples com exportação por GPU
 License:        LicenseRef-unspecified

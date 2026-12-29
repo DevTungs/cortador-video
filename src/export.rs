@@ -1,6 +1,7 @@
 //! Exporta o corte: um ffmpeg por trecho (GPU, com fallback) + concat quando "remover seleção".
 use crate::edit::{Edit, Target};
 use crate::gpu::{self, Attempt, Backend, Codec, Encoder};
+use crate::usage::Meter;
 use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -32,10 +33,11 @@ pub struct Job {
     pub audio: Option<AFmt>, // Some = exporta só o áudio
     pub edit: Edit,
     pub src: (u32, u32),
+    pub fallback_cpu: bool, // se a GPU escolhida falhar, termina na CPU (e avisa)
 }
 
 #[derive(Default)]
-pub struct Prog { pub frac: f64, pub done: Option<Result<String, String>> }
+pub struct Prog { pub frac: f64, pub done: Option<Result<String, String>>, pub info: String }
 
 fn ext(p: &Path) -> String { p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default() }
 
@@ -47,13 +49,13 @@ fn attempts(job: &Job) -> Vec<Attempt> {
         return vec![Attempt { pre: vec![], tail: String::new(), post: ["-c", "copy", "-avoid_negative_ts", "make_zero"].map(String::from).into(), label: "cópia direta, sem recodificar".into() }];
     }
     let mut a = gpu::attempts(&job.enc, job.codec);
-    if job.enc.backend != Backend::Cpu {
-        a.extend(gpu::attempts(&Encoder { backend: Backend::Cpu, node: None }, job.codec)); // último recurso
+    if job.enc.backend != Backend::Cpu && job.fallback_cpu {
+        a.extend(gpu::attempts(&Encoder { backend: Backend::Cpu, node: None }, job.codec)); // só com a opção "se falhar, usar CPU"
     }
     a
 }
 
-fn segment(job: &Job, a: &Attempt, s: f64, e: f64, out: &Path, report: &dyn Fn(f64)) -> Result<(), String> {
+fn segment(job: &Job, a: &Attempt, s: f64, e: f64, out: &Path, prog: &Mutex<Prog>, base: f64, total: f64) -> Result<(), String> {
     let audio_only = job.audio.is_some();
     let mut c = Command::new("ffmpeg");
     c.args(["-y", "-hide_banner", "-v", "error", "-nostdin", "-progress", "pipe:1", "-nostats"]).args(&a.pre);
@@ -85,9 +87,12 @@ fn segment(job: &Job, a: &Attempt, s: f64, e: f64, out: &Path, report: &dyn Fn(f
     let mut err = child.stderr.take().unwrap();
     let errs = std::thread::spawn(move || { let mut s = String::new(); let _ = err.read_to_string(&mut s); s });
     let out_len = (e - s) / job.edit.speed as f64;
+    let mut meter = Meter::new(child.id(), job.enc.backend == Backend::Nvenc);
     for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
         if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok()) {
-            report((us / 1e6).clamp(0.0, out_len) * job.edit.speed as f64);
+            prog.lock().unwrap().frac = (base + (us / 1e6).clamp(0.0, out_len) * job.edit.speed as f64) / total * 0.98;
+        } else if line.starts_with("progress=") {
+            if let Some(u) = meter.sample() { prog.lock().unwrap().info = format!("{} · {u}", a.label) }
         }
     }
     let ok = child.wait().map(|s| s.success()).unwrap_or(false);
@@ -108,14 +113,18 @@ pub fn run(job: &Job, prog: &Mutex<Prog>) -> Result<String, String> {
         let mut last = String::new();
         let mut ok = false;
         let fx = !job.copy && job.audio.is_none() && job.edit.has_video_fx();
-        for a in attempts(job).into_iter().filter(|a| !(fx && a.pre.iter().any(|p| p == "-hwaccel"))) {
-            let base = done;
-            match segment(job, &a, s, e, &out, &|x| prog.lock().unwrap().frac = (base + x) / total * 0.98) {
+        // com filtros de vídeo os quadros precisam voltar à memória: pula só a tentativa que mantém tudo na GPU
+        for a in attempts(job).into_iter().filter(|a| !(fx && a.pre.iter().any(|p| p == "-hwaccel_output_format"))) {
+            prog.lock().unwrap().info = a.label.clone();
+            match segment(job, &a, s, e, &out, prog, done, total) {
                 Ok(()) => { used = a.label; ok = true; break }
                 Err(m) => { last = format!("{}: {m}", a.label); let _ = std::fs::remove_file(&out); }
             }
         }
         if !ok { cleanup(&parts); return Err(last) }
+        if job.enc.backend != Backend::Cpu && !job.copy && job.audio.is_none() && used.starts_with("libx") {
+            used = format!("⚠ caiu para a CPU ({used}); a GPU falhou com: {last}");
+        }
         done += e - s;
     }
     if !single {
@@ -160,7 +169,7 @@ mod tests {
         let prog = Mutex::new(Prog::default());
         for (name, segs, copy, want) in [("keep", vec![(1.0, 4.0)], false, 3.0), ("remove", vec![(0.0, 2.0), (4.0, 6.0)], false, 4.0), ("copy", vec![(1.0, 4.0)], true, 3.0)] {
             let output = d.join(format!("{name}.mp4"));
-            let job = Job { input: input.clone(), output: output.clone(), segs, codec: Codec::H264, enc: g.h264.clone(), copy, audio: None, edit: Edit::default(), src: (640, 360) };
+            let job = Job { input: input.clone(), output: output.clone(), segs, codec: Codec::H264, enc: g.h264.clone(), copy, audio: None, edit: Edit::default(), src: (640, 360), fallback_cpu: false };
             let how = run(&job, &prog).unwrap();
             eprintln!("{name}: {how} -> {:.2}s", dur(&output));
             assert!((dur(&output) - want).abs() < 0.5, "{name}");
@@ -169,7 +178,7 @@ mod tests {
         assert!(std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with('.')), "sobrou arquivo temporário");
         for (f, want) in [(AFmt::Mp3, 3.0), (AFmt::M4a, 3.0), (AFmt::Wav, 3.0)] {
             let output = d.join(format!("a.{}", f.ext()));
-            let job = Job { input: input.clone(), output: output.clone(), segs: vec![(1.0, 4.0)], codec: Codec::H264, enc: g.h264.clone(), copy: false, audio: Some(f), edit: Edit::default(), src: (640, 360) };
+            let job = Job { input: input.clone(), output: output.clone(), segs: vec![(1.0, 4.0)], codec: Codec::H264, enc: g.h264.clone(), copy: false, audio: Some(f), edit: Edit::default(), src: (640, 360), fallback_cpu: false };
             run(&job, &prog).unwrap();
             assert!((dur(&output) - want).abs() < 0.3, "{}", f.ext());
         }
@@ -184,14 +193,16 @@ mod tests {
         edit.repeat = 2;
         edit.res = Some(180);
         let fx = d.join("fx.mp4");
-        let job = Job { input: input.clone(), output: fx.clone(), segs: vec![(0.0, 4.0)], codec: Codec::H264, enc: g.h264.clone(), copy: false, audio: None, edit: edit.clone(), src: (640, 360) };
+        let job = Job { input: input.clone(), output: fx.clone(), segs: vec![(0.0, 4.0)], codec: Codec::H264, enc: g.h264.clone(), copy: false, audio: None, edit: edit.clone(), src: (640, 360), fallback_cpu: false };
         let how = run(&job, &prog).unwrap();
         eprintln!("fx: {how} -> {:.2}s", dur(&fx));
+        if g.h264.backend == Backend::Vaapi { assert!(how.contains("filtros por software"), "com filtros ainda decodifica na GPU: {how}") }
+        if g.h264.backend != Backend::Cpu { assert!(!how.contains("CPU") && !how.contains("caiu"), "{how}") }
         assert!((dur(&fx) - 4.0).abs() < 0.5, "4s a 2x = 2s, repetido 2x = 4s");
         let o = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"]).arg(&fx).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), format!("{}x{}", edit.out_dims((640, 360)).0, edit.out_dims((640, 360)).1));
         let rem = d.join("rem.mp3");
-        let job = Job { input: input.clone(), output: rem.clone(), segs: vec![(0.0, 2.0), (4.0, 6.0)], codec: Codec::H264, enc: g.h264.clone(), copy: false, audio: Some(AFmt::Mp3), edit: Edit::default(), src: (640, 360) };
+        let job = Job { input: input.clone(), output: rem.clone(), segs: vec![(0.0, 2.0), (4.0, 6.0)], codec: Codec::H264, enc: g.h264.clone(), copy: false, audio: Some(AFmt::Mp3), edit: Edit::default(), src: (640, 360), fallback_cpu: false };
         run(&job, &prog).unwrap();
         assert!((dur(&rem) - 4.0).abs() < 0.3, "mp3 remover");
         let _ = std::fs::remove_dir_all(&d);

@@ -4,14 +4,17 @@ mod gpu;
 mod icons;
 mod media;
 mod scan;
+mod settings;
+mod usage;
 
 use edit::{Edit, ImageOv, Rect, Target, TextOv};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, ExternalPaths, FocusHandle, Focusable, ImageSource, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Render, RenderImage,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Render, RenderImage, ScrollEvent,
     ClipboardItem, SharedString, Stateful, Window, WindowBounds, WindowOptions, canvas, div, img, prelude::*, px, rgb, size, svg,
 };
 use gpu::{Backend, Codec, Gpus, enc_name};
+use settings::{PQ, Settings};
 use media::{Media, Player};
 use std::{
     cell::Cell,
@@ -31,6 +34,8 @@ const MUTED: u32 = 0x94a3b8;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag { Start, End, Seek }
+#[derive(Clone, Copy, PartialEq)]
+enum Field { Start, End, Pos }
 #[derive(Clone, Copy, PartialEq)]
 enum Mode { Keep, Remove }
 #[derive(Clone, Copy, PartialEq)]
@@ -64,8 +69,11 @@ struct Cutter {
     codec: Codec,
     copy: bool,
     muted: bool,
-    use_gpu: bool,
-    ph: u32, // altura do preview em pixels (acompanha o tamanho da janela)
+    cfg: Settings,
+    zoom: f64, // zoom da linha do tempo (1 = vídeo inteiro)
+    off: f64,  // início (s) da janela visível da linha do tempo
+    thumb_ver: u64,
+    field: Option<(Field, String)>, // campo de tempo em edição
     audio_only: bool,
     afmt: export::AFmt,
     edit: Edit,
@@ -73,7 +81,6 @@ struct Cutter {
     settings: bool,
     scan: Option<Vec<scan::Check>>,
     scanning: bool,
-    show_scan: bool,
     editing_text: bool,
     crop_ratio: Option<f32>,
     pdrag: Option<PDrag>,
@@ -93,10 +100,24 @@ struct Cutter {
     focus: FocusHandle,
 }
 
+/// mm:ss.mmm (hh:mm:ss.mmm a partir de 1 h)
 fn fmt_t(t: f64) -> String {
-    let t = t.max(0.0);
-    let m = (t / 60.0) as u32;
-    format!("{:02}:{:04.1}", m, t - m as f64 * 60.0)
+    let ms = (t.max(0.0) * 1000.0).round() as u64;
+    let (h, m, s, ms) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+    if h > 0 { format!("{h}:{m:02}:{s:02}.{ms:03}") } else { format!("{m:02}:{s:02}.{ms:03}") }
+}
+
+/// Rótulo da régua: sem frações quando o passo é de 1 s ou mais.
+fn fmt_tick(t: f64, step: f64) -> String {
+    let f = fmt_t(t);
+    if step >= 1.0 { f[..f.len() - 4].to_string() } else if step >= 0.1 { f[..f.len() - 2].to_string() } else { f }
+}
+
+/// "90", "1:30", "1:02:03.5", "1,5" -> segundos.
+fn parse_t(s: &str) -> Option<f64> {
+    let s = s.trim().replace(',', ".");
+    if s.is_empty() || s.matches(':').count() > 2 { return None }
+    s.split(':').try_fold(0.0, |acc, p| p.parse::<f64>().ok().filter(|v| *v >= 0.0).map(|v| acc * 60.0 + v))
 }
 
 fn icon(name: &'static str, sz: f32, color: u32) -> gpui::Svg {
@@ -123,8 +144,8 @@ impl Cutter {
     fn new(cx: &mut Context<Self>, arg: Option<PathBuf>) -> Self {
         let this = Self {
             gpus: None, media: None, start: 0.0, end: 0.0, pos: 0.0, mode: Mode::Keep, fmt: Fmt::Mp4, codec: Codec::H264,
-            copy: false, muted: false, use_gpu: true, ph: 720, audio_only: false, afmt: export::AFmt::Mp3, edit: Edit::default(), tool: Tool::Trim,
-            settings: false, scan: None, scanning: false, show_scan: false, editing_text: false, crop_ratio: None, pdrag: None, drawing: None, pv: (640, 360),
+            copy: false, muted: false, cfg: settings::load(), zoom: 1.0, off: 0.0, thumb_ver: 0, field: None, audio_only: false, afmt: export::AFmt::Mp3, edit: Edit::default(), tool: Tool::Trim,
+            settings: false, scan: None, scanning: false, editing_text: false, crop_ratio: None, pdrag: None, drawing: None, pv: (640, 360),
             view: Rc::new(Cell::new(Bounds::default())), frame: None, thumbs: vec![], drag: None, playing: None, play_ver: 0,
             load_ver: 0, inflight: false, pending: false, export: None, status: "Detectando GPU…".into(), focus: cx.focus_handle(),
         };
@@ -184,25 +205,14 @@ impl Cutter {
             };
             let ok = this.update(cx, |this, cx| {
                 if this.load_ver != ver { return false }
-                this.start = 0.0; this.end = m.dur; this.pos = 0.0;
+                this.start = 0.0; this.end = m.dur; this.pos = 0.0; this.zoom = 1.0; this.off = 0.0; this.field = None;
                 this.media = Some(m.clone());
                 this.status = path.file_name().unwrap_or_default().to_string_lossy().into_owned().into();
                 this.request_frame(cx);
                 cx.notify();
                 true
             }).unwrap_or(false);
-            if !ok { return }
-            for i in 0..THUMBS {
-                let (m2, t) = (m.clone(), m.dur * (i as f64 + 0.5) / THUMBS as f64);
-                let bytes = cx.background_executor().spawn(async move { media::thumb(&m2.path, t, 192, 108) }).await;
-                let alive = this.update(cx, |this, cx| {
-                    if this.load_ver != ver { return false }
-                    this.thumbs[i] = bytes.and_then(|b| media::to_image(192, 108, b));
-                    cx.notify();
-                    true
-                }).unwrap_or(false);
-                if !alive { return }
-            }
+            if ok { this.update(cx, |this, cx| this.reload_thumbs(0, cx)).ok(); }
         }).detach();
     }
 
@@ -220,7 +230,7 @@ impl Cutter {
     fn request_frame(&mut self, cx: &mut Context<Self>) {
         let Some(m) = self.media.clone() else { return };
         if self.inflight { self.pending = true; return }
-        let Some(g) = self.graph(&m, &format!("-2:{}:flags=lanczos", self.ph)) else { return };
+        let Some(g) = self.graph(&m, self.cfg.pq.scale()) else { return };
         self.inflight = true;
         let (t, ver) = (self.pos, self.load_ver);
         cx.spawn(async move |this, cx| {
@@ -245,8 +255,72 @@ impl Cutter {
         let Some(dur) = self.media.as_ref().map(|m| m.dur) else { return };
         self.stop_play();
         self.pos = t.clamp(0.0, dur);
+        self.reveal(self.pos, cx);
         self.request_frame(cx);
         cx.notify();
+    }
+
+    /// Janela visível da linha do tempo: duração em segundos.
+    fn span(&self) -> f64 { self.media.as_ref().map_or(1.0, |m| m.dur / self.zoom) }
+
+    fn clamp_view(&mut self) {
+        let max = self.media.as_ref().map_or(0.0, |m| m.dur) - self.span();
+        self.off = self.off.clamp(0.0, max.max(0.0));
+    }
+
+    /// Rola a linha do tempo se `t` saiu da janela visível.
+    fn reveal(&mut self, t: f64, cx: &mut Context<Self>) {
+        if t < self.off || t > self.off + self.span() {
+            self.off = t - self.span() / 2.0;
+            self.clamp_view();
+            self.reload_thumbs(200, cx);
+        }
+    }
+
+    fn zoom_by(&mut self, factor: f64, anchor: f64, cx: &mut Context<Self>) {
+        let Some((dur, fps)) = self.media.as_ref().map(|m| (m.dur, m.fps)) else { return };
+        let frac = ((anchor - self.off) / self.span()).clamp(0.0, 1.0);
+        self.zoom = (self.zoom * factor).clamp(1.0, (dur * fps / 24.0).max(1.0)); // no máx. ~24 quadros na tela
+        self.off = anchor - frac * self.span();
+        self.clamp_view();
+        self.reload_thumbs(250, cx);
+        cx.notify();
+    }
+
+    fn zoom_selection(&mut self, cx: &mut Context<Self>) {
+        let Some((dur, fps)) = self.media.as_ref().map(|m| (m.dur, m.fps)) else { return };
+        let len = (self.end - self.start).max(1.0 / fps);
+        self.zoom = (dur / (len * 1.1)).clamp(1.0, (dur * fps / 24.0).max(1.0));
+        self.off = self.start - len * 0.05;
+        self.clamp_view();
+        self.reload_thumbs(0, cx);
+        cx.notify();
+    }
+
+    fn fit(&mut self, cx: &mut Context<Self>) { self.zoom = 1.0; self.off = 0.0; self.reload_thumbs(0, cx); cx.notify() }
+
+    /// Recarrega as miniaturas da janela visível (`delay_ms` junta várias rodadas de zoom numa só).
+    fn reload_thumbs(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        let Some(m) = self.media.clone() else { return };
+        self.thumb_ver += 1;
+        let ver = self.thumb_ver;
+        for i in std::mem::replace(&mut self.thumbs, vec![None; THUMBS]).into_iter().flatten() { cx.drop_image(i, None) }
+        let (off, span) = (self.off, self.span());
+        cx.spawn(async move |this, cx| {
+            if delay_ms > 0 { cx.background_executor().timer(Duration::from_millis(delay_ms)).await; }
+            for i in 0..THUMBS {
+                let (m2, t) = (m.clone(), off + span * (i as f64 + 0.5) / THUMBS as f64);
+                if this.update(cx, |this, _| this.thumb_ver != ver).unwrap_or(true) { return }
+                let bytes = cx.background_executor().spawn(async move { media::thumb(&m2.path, t, 192, 108) }).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.thumb_ver != ver { return false }
+                    this.thumbs[i] = bytes.and_then(|b| media::to_image(192, 108, b));
+                    cx.notify();
+                    true
+                }).unwrap_or(false);
+                if !alive { return }
+            }
+        }).detach();
     }
 
     fn set_tool(&mut self, t: Tool, cx: &mut Context<Self>) {
@@ -300,6 +374,7 @@ impl Cutter {
         let (frame, t, limit, done) = (p.player.take_frame(), p.t0 + p.player.count() as f64 / p.fps, p.limit, p.player.done());
         if let Some(b) = frame { let (w, h) = self.pv; self.set_frame(w, h, b, cx) }
         self.pos = t.min(limit);
+        if self.zoom > 1.0 && self.pos > self.off + self.span() { self.reveal(self.pos, cx) }
         if t >= limit || done { self.stop_play() }
         cx.notify();
         self.playing.is_some()
@@ -307,22 +382,42 @@ impl Cutter {
 
     fn timeline_t(&self, x: f32, window: &Window) -> f64 {
         let w = f32::from(window.viewport_size().width) - 2.0 * PAD;
-        self.media.as_ref().map_or(0.0, |m| ((x - PAD) / w).clamp(0.0, 1.0) as f64 * m.dur)
+        self.off + ((x - PAD) / w).clamp(0.0, 1.0) as f64 * self.span()
     }
 
+    /// Arrasta início/fim/cursor; sempre encaixa num quadro e mantém ao menos 1 quadro de seleção.
     fn apply_drag(&mut self, d: Drag, t: f64, cx: &mut Context<Self>) {
+        let Some((dur, fps)) = self.media.as_ref().map(|m| (m.dur, m.fps)) else { return };
+        let (fr, t) = (1.0 / fps, ((t * fps).round() / fps).clamp(0.0, dur));
         match d {
-            Drag::Start => { self.start = t.min(self.end - 0.1).max(0.0); self.seek(self.start, cx) }
-            Drag::End => { self.end = t.max(self.start + 0.1); self.seek(self.end, cx) }
+            Drag::Start => { self.start = t.min(self.end - fr).max(0.0); self.seek(self.start, cx) }
+            Drag::End => { self.end = t.max(self.start + fr).min(dur); self.seek(self.end, cx) }
             Drag::Seek => self.seek(t, cx),
         }
     }
 
-    fn nudge(&mut self, d: Drag, delta: f64, cx: &mut Context<Self>) {
-        let Some(m) = &self.media else { return };
-        let t = if d == Drag::Start { self.start + delta } else { self.end + delta };
-        let t = t.clamp(0.0, m.dur);
-        self.apply_drag(d, t, cx);
+    /// Move o cursor `delta` segundos (encaixado em quadro).
+    fn move_pos(&mut self, delta: f64, cx: &mut Context<Self>) { self.apply_drag(Drag::Seek, self.pos + delta, cx) }
+
+    /// Marca início/fim no cursor; se cruzar o outro lado, empurra o outro para a borda do vídeo.
+    fn mark(&mut self, d: Drag, cx: &mut Context<Self>) {
+        let Some((dur, fps)) = self.media.as_ref().map(|m| (m.dur, m.fps)) else { return };
+        let fr = 1.0 / fps;
+        match d {
+            Drag::Start if self.pos >= self.end - fr => self.end = dur,
+            Drag::End if self.pos <= self.start + fr => self.start = 0.0,
+            _ => {}
+        }
+        self.apply_drag(d, self.pos, cx);
+    }
+
+    fn commit_field(&mut self, cx: &mut Context<Self>) {
+        let Some((f, buf)) = self.field.take() else { return };
+        if buf.is_empty() { cx.notify(); return }
+        match parse_t(&buf) {
+            Some(t) => match f { Field::Start => self.apply_drag(Drag::Start, t, cx), Field::End => self.apply_drag(Drag::End, t, cx), Field::Pos => self.apply_drag(Drag::Seek, t, cx) },
+            None => { self.status = format!("Tempo inválido: \"{buf}\" (use 90, 1:30 ou 1:02:03.5)").into(); cx.notify() }
+        }
     }
 
     /// Área que o quadro ocupa na janela (x, y, w, h), com a mesma proporção do preview.
@@ -399,6 +494,17 @@ impl Cutter {
 
     fn key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
+        if let Some((_, buf)) = &mut self.field {
+            match k.key.as_str() {
+                "enter" => return self.commit_field(cx),
+                "escape" => self.field = None,
+                "backspace" => { buf.pop(); }
+                _ => match &k.key_char { Some(c) if c.chars().all(|ch| ch.is_ascii_digit() || matches!(ch, ':' | '.' | ',')) => buf.push_str(c), _ => return },
+            }
+            cx.notify();
+            return;
+        }
+        if self.settings && k.key == "escape" { self.settings = false; cx.notify(); return }
         if self.editing_text {
             let m = &k.modifiers;
             if let Some(t) = self.edit.text.as_mut() {
@@ -409,8 +515,21 @@ impl Cutter {
                 }
             }
             self.edited(cx);
-        } else if k.key == "space" {
-            self.toggle_play(cx)
+        } else if self.media.is_some() && !self.settings && !k.modifiers.control && !k.modifiers.platform {
+            let fr = 1.0 / self.media.as_ref().map_or(30.0, |m| m.fps);
+            let big = if k.modifiers.shift { 1.0 } else { fr };
+            match k.key.as_str() {
+                "space" => self.toggle_play(cx),
+                "left" => self.move_pos(-big, cx),
+                "right" => self.move_pos(big, cx),
+                "i" => self.mark(Drag::Start, cx),
+                "o" => self.mark(Drag::End, cx),
+                "home" => self.seek(self.start, cx),
+                "end" => self.seek(self.end, cx),
+                "=" | "+" => self.zoom_by(1.5, self.pos, cx),
+                "-" => self.zoom_by(1.0 / 1.5, self.pos, cx),
+                _ => {}
+            }
         }
     }
 
@@ -445,12 +564,26 @@ impl Cutter {
             cx.notify();
             return;
         }
+        let audio = self.audio_only;
+        let (enc, warn) = match g.resolve(self.cfg.enc, self.codec) {
+            Ok(e) => (e, None),
+            Err(_) if audio || self.copy && self.edit.is_default() => (gpu::Encoder { backend: Backend::Cpu, node: None }, None),
+            Err(why) => {
+                let name = self.cfg.enc.map_or("GPU", |b| b.name());
+                if !self.cfg.fallback_cpu {
+                    self.status = format!("{name} indisponível: {why}. Escolha outro codificador em Configurações (⚙).").into();
+                    cx.notify();
+                    return;
+                }
+                (gpu::Encoder { backend: Backend::Cpu, node: None }, Some(format!("⚠ {name} indisponível ({why}); exportando com a CPU.")))
+            }
+        };
         let job = export::Job {
-            input: m.path.clone(), output: out.clone(), segs, codec: self.codec, enc: self.encoder(&g),
+            input: m.path.clone(), output: out.clone(), segs, codec: self.codec, enc, fallback_cpu: self.cfg.fallback_cpu,
             copy: self.copy && self.edit.is_default() && !self.audio_only, audio: self.audio_only.then_some(self.afmt),
             edit: self.edit.clone(), src: (m.src_w, m.src_h),
         };
-        let prog = Arc::new(Mutex::new(export::Prog::default()));
+        let prog = Arc::new(Mutex::new(export::Prog { info: warn.unwrap_or_default(), ..Default::default() }));
         self.export = Some(prog.clone());
         self.status = "Exportando…".into();
         let t0 = Instant::now();
@@ -474,23 +607,29 @@ impl Cutter {
         }).detach();
     }
 
-    /// Encoder escolhido: o de GPU detectado, ou CPU se o usuário preferiu (ou se não há GPU utilizável).
-    fn encoder(&self, g: &Gpus) -> gpu::Encoder {
-        let e = g.encoder(self.codec);
-        if self.use_gpu { e.clone() } else { gpu::Encoder { backend: Backend::Cpu, node: None } }
-    }
-
-    fn gpu_ok(&self) -> bool { self.gpus.as_ref().is_some_and(|g| g.encoder(self.codec).backend != Backend::Cpu) }
-
     fn gpu_label(&self) -> String {
         let Some(g) = &self.gpus else { return "Detectando GPU…".into() };
         let names = if g.list.is_empty() { "nenhuma GPU encontrada".to_string() } else { g.list.iter().map(|x| x.name.clone()).collect::<Vec<_>>().join(" + ") };
-        let e = g.encoder(self.codec);
-        if e.backend == Backend::Cpu {
-            return format!("{names} → GPU indisponível, exporta com CPU (veja ⚙)");
+        match g.resolve(self.cfg.enc, self.codec) {
+            Ok(e) if e.backend == Backend::Cpu => format!("{names} → exportando com a CPU ({})", enc_name(Backend::Cpu, self.codec)),
+            Ok(e) => format!("{names} → {} [GPU]", enc_name(e.backend, self.codec)),
+            Err(_) => format!("{names} → ⚠ {} indisponível ({})", self.cfg.enc.map_or("GPU", |b| b.name()), if self.cfg.fallback_cpu { "usará CPU" } else { "escolha outro em ⚙" }),
         }
-        if !self.use_gpu { return format!("{names} → exportando com CPU ({})", enc_name(Backend::Cpu, self.codec)) }
-        format!("{names} → {} [GPU]", enc_name(e.backend, self.codec))
+    }
+
+    fn set_cfg(&mut self, f: impl FnOnce(&mut Settings), cx: &mut Context<Self>) { f(&mut self.cfg); settings::save(&self.cfg); cx.notify() }
+
+    /// Campo de tempo: clique, digite (90, 1:30, 1:02:03.5) e Enter.
+    fn time_field(&self, id: &'static str, f: Field, val: f64, cx: &mut Context<Self>) -> Stateful<Div> {
+        let ed = self.field.as_ref().filter(|(g, _)| *g == f).map(|(_, b)| b.clone());
+        div().id(id).w(px(104.0)).h(px(36.0)).flex().items_center().justify_center().rounded_md().cursor_text().text_sm().whitespace_nowrap()
+            .bg(rgb(PANEL)).border_1().border_color(rgb(if ed.is_some() { ACCENT } else { PANEL2 }))
+            .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| { t.field = Some((f, String::new())); cx.notify() }))
+            .child(match ed {
+                Some(b) if b.is_empty() => div().text_color(rgb(MUTED)).child(format!("{}▏", fmt_t(val))),
+                Some(b) => div().child(format!("{b}▏")),
+                None => div().child(fmt_t(val)),
+            })
     }
 
     // ---------- painéis de cada ferramenta ----------
@@ -500,18 +639,33 @@ impl Cutter {
         let step = |id: &'static str, ic: &'static str| ibtn(id, ic, "", false);
         match self.tool {
             Tool::Trim => {
-                let stepper = |id: &'static str, name: &'static str, d: Drag, val: f64, cx: &mut Context<Self>| {
-                    div().flex().items_center().gap_1()
-                        .child(label(name))
-                        .child(step(if d == Drag::Start { "s-" } else { "e-" }, "minus").on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.nudge(d, -0.1, cx))))
-                        .child(div().id(id).w(px(58.0)).flex().justify_center().text_sm().child(fmt_t(val)))
-                        .child(step(if d == Drag::Start { "s+" } else { "e+" }, "plus").on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.nudge(d, 0.1, cx))))
-                };
-                row().child(stepper("sv", "Início", Drag::Start, self.start, cx)).child(stepper("ev", "Fim", Drag::End, self.end, cx))
-                    .child(label(format!("Seleção {}", fmt_t(self.end - self.start))))
-                    .child(div().flex().gap_1()
-                        .child(chip("keep", "Manter seleção", self.mode == Mode::Keep).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.mode = Mode::Keep; cx.notify() })))
-                        .child(chip("rem", "Remover seleção", self.mode == Mode::Remove).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.mode = Mode::Remove; cx.notify() }))))
+                let fps = m.fps;
+                let fr = 1.0 / fps;
+                let mv = |id: &'static str, ic: &'static str, d: f64, cx: &mut Context<Self>| ibtn(id, ic, "", false).on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.move_pos(d, cx)));
+                let cursor = div().flex().items_center().gap_1().child(label("Cursor"))
+                    .child(mv("p-1s", "skip_b", -1.0, cx)).child(mv("p-1f", "prev", -fr, cx))
+                    .child(self.time_field("f-pos", Field::Pos, self.pos, cx))
+                    .child(mv("p+1f", "next", fr, cx)).child(mv("p+1s", "skip_f", 1.0, cx));
+                let sel = div().flex().items_center().gap_1()
+                    .child(label("Início")).child(self.time_field("f-start", Field::Start, self.start, cx))
+                    .child(ibtn("mk-in", "mark_in", "", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.mark(Drag::Start, cx))))
+                    .child(div().w(px(8.0)))
+                    .child(label("Fim")).child(self.time_field("f-end", Field::End, self.end, cx))
+                    .child(ibtn("mk-out", "mark_out", "", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.mark(Drag::End, cx))));
+                let zoom = div().flex().items_center().gap_1().child(label("Zoom"))
+                    .child(ibtn("z-", "zoom_out", "", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.zoom_by(1.0 / 1.6, t.pos, cx))))
+                    .child(ibtn("z+", "zoom_in", "", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.zoom_by(1.6, t.pos, cx))))
+                    .child(ibtn("z-fit", "fit", "", self.zoom == 1.0).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.fit(cx))))
+                    .child(ibtn("z-sel", "zoom_sel", "", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.zoom_selection(cx))))
+                    .child(label(format!("{:.1}x", self.zoom)));
+                div().flex().flex_col().gap_2()
+                    .child(row().child(cursor).child(zoom))
+                    .child(row().child(sel)
+                        .child(label(format!("Seleção {} · {} quadros", fmt_t(self.end - self.start), ((self.end - self.start) * fps).round() as u64)))
+                        .child(div().flex().gap_1()
+                            .child(chip("keep", "Manter seleção", self.mode == Mode::Keep).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.mode = Mode::Keep; cx.notify() })))
+                            .child(chip("rem", "Remover seleção", self.mode == Mode::Remove).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.mode = Mode::Remove; cx.notify() })))))
+                    .child(label("Teclas: ←/→ quadro · Shift+←/→ 1 s · I início · O fim · Home/End · +/− zoom · roda do mouse na linha do tempo = zoom (Shift = rolar)"))
                     .into_any_element()
             }
             Tool::Crop => {
@@ -613,23 +767,87 @@ impl Cutter {
 
     fn run_scan(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.gpus.clone() else { return };
-        self.show_scan = true; self.scanning = true; cx.notify();
+        self.scanning = true; cx.notify();
         cx.spawn(async move |this, cx| {
             let r = cx.background_executor().spawn(async move { scan::run(&g) }).await;
             this.update(cx, |t, cx| { t.scan = Some(r); t.scanning = false; cx.notify() }).ok();
         }).detach();
     }
 
-    fn scan_panel(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn settings_page(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        use export::AFmt;
         use scan::Level;
-        let mut col = div().id("scan-panel").flex().flex_col().gap_2().p_3().rounded_md().bg(rgb(PANEL)).max_h(px(260.0)).overflow_y_scroll()
-            .child(div().flex().items_center().justify_between().child(label("Verificação do sistema"))
-                .child(div().flex().gap_1()
-                    .child(ibtn("scan-copy-all", "copy", "Copiar relatório", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
-                        if let Some(v) = &t.scan { cx.write_to_clipboard(ClipboardItem::new_string(scan::text(v))) }
-                    })))
-                    .child(ibtn("scan-again", "scan", "Verificar de novo", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.run_scan(cx))))));
-        if self.scanning { return col.child(div().text_sm().text_color(rgb(MUTED)).child("Verificando GPU, drivers e codecs…")) }
+        let section = |t: &str| div().flex().flex_col().gap_2().p_3().rounded_md().bg(rgb(PANEL)).child(div().text_sm().child(t.to_string()));
+        let has_audio = self.media.as_ref().is_none_or(|m| m.has_audio);
+        let codec = self.codec;
+
+        // ---- Saída
+        let mut out = section("Saída").child(div().flex().flex_wrap().items_center().gap_3()
+            .child(div().flex().items_center().gap_1().child(label("Tipo"))
+                .child(ibtn("o-video", "film", "Vídeo", !self.audio_only).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.audio_only = false; cx.notify() })))
+                .child(ibtn("o-audio", "music", "Só áudio", self.audio_only).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.audio_only = true; cx.notify() })))));
+        out = if self.audio_only {
+            out.child(div().flex().items_center().gap_1().child(label("Formato"))
+                .child(chip("mp3", "MP3", self.afmt == AFmt::Mp3).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.afmt = AFmt::Mp3; cx.notify() })))
+                .child(chip("m4a", "M4A", self.afmt == AFmt::M4a).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.afmt = AFmt::M4a; cx.notify() })))
+                .child(chip("wav", "WAV", self.afmt == AFmt::Wav).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.afmt = AFmt::Wav; cx.notify() }))))
+        } else {
+            let can_copy = self.edit.is_default();
+            out.child(div().flex().items_center().gap_1().child(label("Formato"))
+                .child(chip("mp4", "MP4", self.fmt == Fmt::Mp4).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.fmt = Fmt::Mp4; cx.notify() })))
+                .child(chip("mkv", "MKV", self.fmt == Fmt::Mkv).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.fmt = Fmt::Mkv; cx.notify() })))
+                .child(chip("mov", "MOV", self.fmt == Fmt::Mov).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.fmt = Fmt::Mov; cx.notify() }))))
+            .child(chip("copy", if can_copy { "Sem recodificação (instantâneo; corta nos quadros-chave)" } else { "Sem recodificação (indisponível com edições)" }, self.copy && can_copy)
+                .opacity(if can_copy { 1.0 } else { 0.4 }).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.copy = !t.copy; cx.notify() })))
+        };
+        if !has_audio { out = out.child(div().text_xs().text_color(rgb(0xfbbf24)).child("O vídeo aberto não tem faixa de áudio.")) }
+
+        // ---- Codificador
+        let mut enc = section("Codificador de vídeo (exportação)").child(div().flex().flex_wrap().items_center().gap_3()
+            .child(div().flex().items_center().gap_1().child(label("Codec"))
+                .child(chip("h264", "H.264", codec == Codec::H264).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.codec = Codec::H264; cx.notify() })))
+                .child(chip("h265", "H.265", codec == Codec::Hevc).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.codec = Codec::Hevc; cx.notify() }))))
+            .child(chip("fb", "Se falhar, terminar na CPU", self.cfg.fallback_cpu).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.set_cfg(|c| c.fallback_cpu = !c.fallback_cpu, cx)))));
+        match self.gpus.clone() {
+            None => enc = enc.child(label("Detectando GPU…")),
+            Some(g) => {
+                let list = if g.list.is_empty() { "nenhuma GPU encontrada".to_string() } else { g.list.iter().map(|x| format!("{} ({})", x.name, if x.driver.is_empty() { "sem driver" } else { &x.driver })).collect::<Vec<_>>().join(" + ") };
+                enc = enc.child(label(format!("GPU: {list}")));
+                for (i, opt) in std::iter::once(None).chain(Backend::ALL.into_iter().map(Some)).enumerate() {
+                    let sel = self.cfg.enc == opt;
+                    let (title, sub, ok) = match opt {
+                        None => ("Automático (recomendado)".to_string(), format!("Usa o melhor que funciona aqui: {}", enc_name(g.encoder(codec).backend, codec)), true),
+                        Some(b) => match g.avail(b, codec) {
+                            Ok(_) => (b.name().to_string(), format!("{} — {}", enc_name(b, codec), if b == Backend::Cpu { "processador".to_string() } else { g.gpu_of(b, codec).unwrap_or("GPU").to_string() }), true),
+                            Err(m) => (b.name().to_string(), format!("indisponível: {}", m.chars().take(200).collect::<String>()), false),
+                        },
+                    };
+                    enc = enc.child(div().id(("enc", i)).flex().items_start().gap_3().p_2().rounded_md().bg(rgb(if sel { PANEL2 } else { BG }))
+                        .border_1().border_color(rgb(if sel { ACCENT } else { PANEL2 })).opacity(if ok { 1.0 } else { 0.6 })
+                        .when(ok, |d| d.cursor_pointer().on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.set_cfg(|c| c.enc = opt, cx))))
+                        .child(div().mt_1().size(px(16.0)).flex_none().rounded_full().border_2().border_color(rgb(if sel { ACCENT } else { MUTED })).flex().items_center().justify_center()
+                            .when(sel, |d| d.child(div().size(px(8.0)).rounded_full().bg(rgb(ACCENT)))))
+                        .child(div().flex().flex_col().min_w_0().child(div().text_sm().child(title))
+                            .child(div().text_xs().text_color(rgb(if ok { MUTED } else { 0xfbbf24 })).child(sub))));
+                }
+                if let Some(b) = self.cfg.enc.filter(|b| g.avail(*b, codec).is_err()) {
+                    enc = enc.child(div().text_xs().text_color(rgb(0xfbbf24)).child(format!("{} não está disponível para {}: {}.", b.name(), if codec == Codec::H264 { "H.264" } else { "H.265" },
+                        if self.cfg.fallback_cpu { "a exportação vai terminar na CPU (e avisar)" } else { "a exportação será bloqueada até você escolher outro" })));
+                }
+            }
+        }
+        enc = enc.child(div().text_xs().text_color(rgb(MUTED)).child("Durante a exportação o app mostra o uso real do motor de vídeo da GPU (codificação/decodificação). Monitores de sistema costumam mostrar só o motor gráfico, que quase não se mexe nesse trabalho."));
+
+        // ---- Preview
+        let pq = |id: &'static str, n: &'static str, v: PQ| chip(id, n, self.cfg.pq == v).on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.set_pq(v, cx)));
+        let prev = section("Qualidade do preview").child(div().flex().items_center().gap_1()
+            .child(pq("pq-hi", "Alta", PQ::High)).child(pq("pq-med", "Média", PQ::Med)).child(pq("pq-lo", "Baixa", PQ::Low)))
+            .child(label("Alta = resolução original do arquivo (pesado em 4K) · Média = até 720p · Baixa = até 360p (leve)."));
+
+        // ---- Sistema
+        let mut sys = section("Sistema").child(div().flex().items_center().gap_1()
+            .child(ibtn("scan-again", "scan", if self.scanning { "Verificando…" } else { "Verificar sistema" }, false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.run_scan(cx))))
+            .child(ibtn("scan-copy-all", "copy", "Copiar relatório", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { if let Some(v) = &t.scan { cx.write_to_clipboard(ClipboardItem::new_string(scan::text(v))) } }))));
         for (i, c) in self.scan.clone().unwrap_or_default().into_iter().enumerate() {
             let color = match c.level { Level::Ok => 0x4ade80, Level::Warn => 0xfbbf24, Level::Bad => 0xf87171, Level::Info => 0x93c5fd };
             let mut row = div().flex().flex_col().gap_1().child(div().text_sm().text_color(rgb(color)).child(c.title.clone()));
@@ -640,54 +858,23 @@ impl Cutter {
                     .child(div().flex_1().min_w_0().p_2().rounded_md().bg(rgb(0x0b1220)).text_xs().text_color(rgb(0xe6edf7)).child(f))
                     .child(ibtn(("fix-copy", i), "copy", "", false).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(f2.clone()))))));
             }
-            col = col.child(row);
+            sys = sys.child(row);
         }
-        col
+
+        div().id("settings").flex_1().min_h_0().flex().flex_col().gap_3().overflow_y_scroll()
+            .child(div().flex().items_center().gap_3()
+                .child(ibtn("back", "prev", "Voltar", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.settings = false; cx.notify() })))
+                .child(div().text_lg().child("Configurações")))
+            .child(enc).child(prev).child(out).child(sys)
     }
 
-    fn settings_panel(&mut self, has_audio: bool, cx: &mut Context<Self>) -> Div {
-        use gpui::ParentElement as _;
-        use export::AFmt;
-        let mut d = div().flex().flex_wrap().items_center().gap_3().p_3().rounded_md().bg(rgb(PANEL))
-            .child(div().flex().items_center().gap_1().child(label("Saída"))
-                .child(ibtn("o-video", "film", "Vídeo", !self.audio_only).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.audio_only = false; cx.notify() })))
-                .child(ibtn("o-audio", "music", "Só áudio", self.audio_only).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.audio_only = true; cx.notify() }))));
-        d = if self.audio_only {
-            d.child(div().flex().items_center().gap_1().child(label("Formato"))
-                .child(chip("mp3", "MP3", self.afmt == AFmt::Mp3).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.afmt = AFmt::Mp3; cx.notify() })))
-                .child(chip("m4a", "M4A", self.afmt == AFmt::M4a).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.afmt = AFmt::M4a; cx.notify() })))
-                .child(chip("wav", "WAV", self.afmt == AFmt::Wav).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.afmt = AFmt::Wav; cx.notify() }))))
-        } else {
-            let can_copy = self.edit.is_default();
-            d.child(div().flex().items_center().gap_1().child(label("Formato"))
-                .child(chip("mp4", "MP4", self.fmt == Fmt::Mp4).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.fmt = Fmt::Mp4; cx.notify() })))
-                .child(chip("mkv", "MKV", self.fmt == Fmt::Mkv).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.fmt = Fmt::Mkv; cx.notify() })))
-                .child(chip("mov", "MOV", self.fmt == Fmt::Mov).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.fmt = Fmt::Mov; cx.notify() }))))
-            .child(div().flex().items_center().gap_1().opacity(if self.copy && can_copy { 0.4 } else { 1.0 }).child(label("Codec"))
-                .child(chip("h264", "H.264", self.codec == Codec::H264).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.codec = Codec::H264; cx.notify() })))
-                .child(chip("h265", "H.265", self.codec == Codec::Hevc).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.codec = Codec::Hevc; cx.notify() }))))
-            .child(chip("copy", if can_copy { "Sem recodificação (instantâneo)" } else { "Sem recodificação (indisponível com edições)" }, self.copy && can_copy)
-                .opacity(if can_copy { 1.0 } else { 0.4 }).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.copy = !t.copy; cx.notify() })))
-        };
-        if !has_audio { d = d.child(div().text_xs().text_color(rgb(0xfbbf24)).child("sem faixa de áudio")) }
-        if !self.audio_only {
-            let ok = self.gpu_ok();
-            d = d.child(div().flex().items_center().gap_1().child(label("Codificar com"))
-                .child(chip("enc-gpu", "GPU", ok && self.use_gpu).opacity(if ok { 1.0 } else { 0.4 }).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { if t.gpu_ok() { t.use_gpu = true; cx.notify() } })))
-                .child(chip("enc-cpu", "CPU", !ok || !self.use_gpu).on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.use_gpu = false; cx.notify() }))));
-        }
-        let mut col = div().flex().flex_col().gap_2().child(d);
-        if !self.audio_only && !self.gpu_ok() {
-            if let Some(g) = &self.gpus {
-                let mut why = div().flex().flex_col().gap_1().p_3().rounded_md().bg(rgb(PANEL)).text_xs().text_color(rgb(0xfbbf24))
-                    .child("Nenhum encoder de GPU funcionou neste computador, então a exportação usa a CPU. Motivos informados pelo ffmpeg:");
-                for n in g.notes.iter().take(6) { why = why.child(div().text_color(rgb(MUTED)).child(n.clone())) }
-                why = why.child(div().text_color(rgb(MUTED)).child("Dica: em Fedora/RPM Fusion, H.264/H.265 por VAAPI exigem o ffmpeg e o mesa-va-drivers (freeworld) do RPM Fusion; no Arch, o libva-mesa-driver."));
-                col = col.child(why);
-            }
-        }
-        col
+    fn set_pq(&mut self, pq: PQ, cx: &mut Context<Self>) {
+        if self.cfg.pq == pq { return }
+        self.stop_play(); // o novo tamanho de quadro só vale depois do próximo quadro
+        self.set_cfg(|c| c.pq = pq, cx);
+        self.request_frame(cx);
     }
+
 }
 
 impl Focusable for Cutter {
@@ -716,10 +903,22 @@ impl Render for Cutter {
         let header = div().flex().items_center().gap_3()
             .child(div().text_lg().whitespace_nowrap().child("Cortador de Vídeo"))
             .child(div().flex_1().min_w_0().text_xs().text_color(rgb(0x7dd3fc)).overflow_hidden().whitespace_nowrap().child(self.gpu_label()))
+            .child(ibtn("gear", "gear", "", self.settings).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.settings = !this.settings;
+                if this.settings && this.scan.is_none() { this.run_scan(cx) }
+                cx.notify()
+            })))
             .child(ibtn("open", "open", "Abrir", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_dialog(cx))));
 
+        // Barra de status: durante a exportação mostra o encoder realmente usado e o uso de GPU/CPU
+        let (frac, info) = match self.export.as_ref().map(|p| { let g = p.lock().unwrap(); (g.frac as f32, g.info.clone()) }) { Some((f, i)) => (Some(f), Some(i)), None => (None, None) };
+        let status = div().min_h(px(20.0)).flex().items_center().gap_3().text_xs().text_color(rgb(MUTED))
+            .when_some(frac, |d, f| d.child(div().w(px(160.0)).flex_none().h(px(8.0)).rounded_full().bg(rgb(PANEL)).child(div().h_full().w(px(160.0 * f.clamp(0.0, 1.0))).rounded_full().bg(rgb(ACCENT)))).child(format!("{:.0}%", f * 100.0)))
+            .child(div().flex_1().min_w_0().overflow_hidden().child(info.filter(|i| !i.is_empty()).map(SharedString::from).unwrap_or_else(|| self.status.clone())));
+
+        if self.settings { return root.child(header).child(self.settings_page(cx)).child(status) }
         let Some(m) = self.media.clone() else {
-            return root.child(header).child(div().flex_1().flex().items_center().justify_center().text_color(rgb(MUTED)).child(self.status.clone()));
+            return root.child(header).child(div().flex_1().flex().items_center().justify_center().text_color(rgb(MUTED)).child(self.status.clone())).child(status);
         };
 
         // Barra de ferramentas (só o ícone; a ativa mostra o nome)
@@ -728,20 +927,12 @@ impl Render for Cutter {
                 ibtn(("tool", i), ic, if t == self.tool { name } else { "" }, t == self.tool).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_tool(t, cx)))
             }))
             .child(div().flex_1())
+            .child(div().flex().items_center().gap_1().child(label("Preview"))
+                .children([("pq-hi", "Alta", PQ::High), ("pq-med", "Média", PQ::Med), ("pq-lo", "Baixa", PQ::Low)].map(|(id, n, v)|
+                    chip(id, n, self.cfg.pq == v).on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.set_pq(v, cx))))))
             .child(ibtn("reset", "reset", "Redefinir", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reset(cx))));
 
         // Preview + sobreposições
-        // O preview é renderizado no tamanho em que aparece (em pixels reais da tela), em degraus: 360/540/720p.
-        let want = {
-            let px_h = f32::from(self.view.get().size.height) * window.scale_factor();
-            if px_h <= 0.0 { self.ph } else if px_h <= 450.0 { 360 } else if px_h <= 630.0 { 540 } else { 720 }
-        };
-        if want != self.ph {
-            self.ph = want;
-            cx.spawn(async move |this, cx| {
-                this.update(cx, |this, cx| { this.stop_play(); this.request_frame(cx); cx.notify() }).ok();
-            }).detach();
-        }
         let (cx0, cy0, cw, ch) = self.content_rect();
         let o = self.view.get().origin;
         let (ox, oy) = (cx0 - f32::from(o.x), cy0 - f32::from(o.y));
@@ -769,9 +960,11 @@ impl Render for Cutter {
         if self.tool == Tool::Image { if let Some(i) = &self.edit.image { pv = pv.child(marker(i.cx, i.cy)) } }
         if self.tool == Tool::Text { if let Some(t) = &self.edit.text { pv = pv.child(marker(t.cx, t.cy)) } }
 
-        // Linha do tempo
-        let x = |t: f64| (t / m.dur) as f32 * tl_w;
+        // Linha do tempo (com zoom: mostra só a janela [off, off+span])
+        let span = m.dur / self.zoom;
+        let x = |t: f64| ((t - self.off) / span) as f32 * tl_w;
         let (xs, xe, xp) = (x(self.start), x(self.end), x(self.pos));
+        let vis = |v: f32| v.clamp(0.0, tl_w);
         let strip = div().absolute().top_0().left_0().w(px(tl_w)).h(px(54.0)).flex().overflow_hidden().rounded_md().children(
             self.thumbs.iter().map(|t| match t {
                 Some(i) => img(ImageSource::Render(i.clone())).w(px(tl_w / THUMBS as f32)).h(px(54.0)).into_any_element(),
@@ -780,44 +973,63 @@ impl Render for Cutter {
         );
         let keep = self.mode == Mode::Keep;
         let dim = |l: f32, w: f32, on: bool| div().absolute().top_0().left(px(l)).w(px(w.max(0.0))).h(px(54.0)).bg(rgb(0x000000)).opacity(if on { 0.65 } else { 0.0 });
-        let handle = |l: f32| div().absolute().top(px(-3.0)).left(px(l - 5.0)).w(px(10.0)).h(px(60.0)).rounded_sm().bg(rgb(ACCENT));
+        let handle = |l: f32| div().absolute().top(px(-4.0)).left(px(l - 7.0)).w(px(14.0)).h(px(62.0)).rounded_md().bg(rgb(ACCENT)).flex().items_center().justify_center()
+            .child(div().w(px(2.0)).h(px(24.0)).rounded_full().bg(rgb(0x04222a)));
         let timeline = div().relative().w(px(tl_w)).h(px(60.0)).mt_6().flex_none()
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 let px_ = f32::from(ev.position.x) - PAD;
                 let w = f32::from(window.viewport_size().width) - 2.0 * PAD;
-                let dur = this.media.as_ref().map_or(1.0, |m| m.dur);
-                let (a, b) = ((this.start / dur) as f32 * w, (this.end / dur) as f32 * w);
-                let d = if (px_ - a).abs() < 12.0 { Drag::Start } else if (px_ - b).abs() < 12.0 { Drag::End } else { Drag::Seek };
+                let sp = this.span();
+                let (a, b) = (((this.start - this.off) / sp) as f32 * w, ((this.end - this.off) / sp) as f32 * w);
+                let (da, db) = ((px_ - a).abs(), (px_ - b).abs());
+                let d = if da.min(db) < 14.0 { if da <= db { Drag::Start } else { Drag::End } } else { Drag::Seek };
                 this.drag = Some(d);
                 let t = this.timeline_t(f32::from(ev.position.x), window);
                 this.apply_drag(d, t, cx);
             }))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                let d = ev.delta.pixel_delta(px(16.0));
+                let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+                if ev.modifiers.shift || dx.abs() > dy.abs() {
+                    let w = f32::from(window.viewport_size().width) - 2.0 * PAD;
+                    this.off -= f64::from(if dx.abs() > dy.abs() { dx } else { dy }) / f64::from(w) * this.span();
+                    this.clamp_view();
+                    this.reload_thumbs(200, cx);
+                    cx.notify();
+                } else if dy != 0.0 {
+                    let anchor = this.timeline_t(f32::from(ev.position.x), window);
+                    this.zoom_by(if dy > 0.0 { 1.25 } else { 0.8 }, anchor, cx);
+                }
+            }))
             .child(strip)
-            .child(dim(0.0, xs, keep)).child(dim(xe, tl_w - xe, keep)).child(dim(xs, xe - xs, !keep))
-            .child(handle(xs)).child(handle(xe))
-            .child(div().absolute().top(px(-4.0)).left(px(xp - 1.0)).w(px(2.0)).h(px(62.0)).bg(rgb(0xffffff)))
-            .child(div().absolute().top(px(-24.0)).left(px((xp - 28.0).clamp(0.0, tl_w - 56.0))).w(px(56.0)).py_0p5().rounded_md().bg(rgb(0xffffff)).text_color(rgb(0x000000)).text_xs().flex().justify_center().child(fmt_t(self.pos)));
+            .child(dim(0.0, vis(xs), keep)).child(dim(vis(xe), tl_w - vis(xe), keep)).child(dim(vis(xs), vis(xe) - vis(xs), !keep))
+            .when((-7.0..=tl_w + 7.0).contains(&xs), |d| d.child(handle(xs)))
+            .when((-7.0..=tl_w + 7.0).contains(&xe), |d| d.child(handle(xe)))
+            .when((0.0..=tl_w).contains(&xp), |d| d
+                .child(div().absolute().top(px(-4.0)).left(px(xp - 1.0)).w(px(2.0)).h(px(62.0)).bg(rgb(0xffffff)))
+                .child(div().absolute().top(px(-24.0)).left(px((xp - 40.0).clamp(0.0, tl_w - 80.0))).w(px(80.0)).py_0p5().rounded_md().bg(rgb(0xffffff)).text_color(rgb(0x000000)).text_xs().flex().justify_center().child(fmt_t(self.pos))));
 
-        // Barra de controle: reproduzir | painel da ferramenta | configurações | salvar
+        // Régua de tempo + mapa da janela visível
+        let steps = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
+        let step = steps.into_iter().find(|s| (*s / span) as f32 * tl_w >= 90.0).unwrap_or(3600.0);
+        let (k0, k1) = ((self.off / step).ceil() as i64, ((self.off + span) / step).floor() as i64);
+        let ruler = div().relative().w(px(tl_w)).h(px(30.0)).flex_none()
+            .children((k0..=k1).take(80).map(|k| {
+                let t = k as f64 * step;
+                div().absolute().top_0().left(px(x(t))).child(div().w(px(1.0)).h(px(6.0)).bg(rgb(MUTED)))
+                    .child(div().absolute().top(px(7.0)).left(px(3.0)).text_xs().text_color(rgb(MUTED)).whitespace_nowrap().child(fmt_tick(t, step)))
+            }))
+            .when(self.zoom > 1.0, |d| d.child(div().absolute().top(px(24.0)).left_0().w(px(tl_w)).h(px(4.0)).rounded_full().bg(rgb(PANEL))
+                .child(div().absolute().top_0().left(px((self.off / m.dur) as f32 * tl_w)).w(px((tl_w / self.zoom as f32).max(6.0))).h(px(4.0)).rounded_full().bg(rgb(MUTED)))));
+
+        // Barra de controle: reproduzir | painel da ferramenta | salvar
         let panel = self.panel(&m, cx);
         let controls = div().flex().flex_wrap().items_center().gap_3()
             .child(ibtn("play", if self.playing.is_some() { "pause" } else { "play" }, "", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))))
             .child(div().flex_1().min_w(px(200.0)).child(panel))
-            .child(ibtn("scan", "scan", "", self.show_scan).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                if this.show_scan { this.show_scan = false; cx.notify() } else if this.scan.is_none() { this.run_scan(cx) } else { this.show_scan = true; cx.notify() }
-            })))
-            .child(ibtn("gear", "gear", "", self.settings).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.settings = !this.settings; cx.notify() })))
             .child(ibtn("save", "save", if exporting { "Exportando…" } else { "Salvar" }, !exporting).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.save(cx))));
 
-        let frac = self.export.as_ref().map(|p| p.lock().unwrap().frac as f32);
-        let status = div().min_h(px(20.0)).flex().items_center().gap_3().text_xs().text_color(rgb(MUTED))
-            .when_some(frac, |d, f| d.child(div().w(px(200.0)).h(px(8.0)).rounded_full().bg(rgb(PANEL)).child(div().h_full().w(px(200.0 * f.clamp(0.0, 1.0))).rounded_full().bg(rgb(ACCENT)))).child(format!("{:.0}%", f * 100.0)))
-            .child(div().flex_1().min_w_0().overflow_hidden().child(self.status.clone()));
-
-        let mut root = root.child(header).child(toolbar).child(pv).child(timeline).child(controls);
-        if self.settings { root = root.child(self.settings_panel(m.has_audio, cx)) }
-        if self.show_scan { root = root.child(self.scan_panel(cx)) }
-        root.child(status)
+        root.child(header).child(toolbar).child(pv).child(timeline).child(ruler).child(controls).child(status)
     }
 }
 
@@ -836,4 +1048,19 @@ fn main() {
         ).detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tempo_ida_e_volta() {
+        assert_eq!(fmt_t(83.456), "01:23.456");
+        assert_eq!(fmt_t(3723.5), "1:02:03.500");
+        for (s, want) in [("90", 90.0), ("1:30", 90.0), ("1:02:03.5", 3723.5), ("1,5", 1.5), (" 0:00.040 ", 0.04)] { assert_eq!(parse_t(s), Some(want), "{s}") }
+        for s in ["", "abc", "1:2:3:4", "-5", "1::2"] { assert_eq!(parse_t(s), None, "{s}") }
+        assert_eq!(fmt_tick(75.0, 5.0), "01:15");
+        assert_eq!(fmt_tick(75.5, 0.5), "01:15.5");
+    }
 }

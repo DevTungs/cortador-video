@@ -48,6 +48,17 @@ icons! {
     "al_r" => r#"<path d="M3 6h18M9 12h12M5 18h16"/>"#,
     "scan" => r#"<circle cx="11" cy="11" r="7"/><path d="M21 21l-5-5"/>"#,
     "copy" => r#"<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#,
+    "prev" => r#"<path d="M15 5l-7 7 7 7"/>"#,
+    "next" => r#"<path d="M9 5l7 7-7 7"/>"#,
+    "skip_b" => r#"<path d="M18 6l-6 6 6 6M10 6l-6 6 6 6"/>"#,
+    "skip_f" => r#"<path d="M6 6l6 6-6 6M14 6l6 6-6 6"/>"#,
+    "mark_in" => r#"<path d="M8 4H4v16h4M10 12h11M17 8l4 4-4 4"/>"#,
+    "mark_out" => r#"<path d="M16 4h4v16h-4M14 12H3M7 8l-4 4 4 4"/>"#,
+    "zoom_in" => r#"<circle cx="11" cy="11" r="7"/><path d="M21 21l-5-5M11 8v6M8 11h6"/>"#,
+    "zoom_out" => r#"<circle cx="11" cy="11" r="7"/><path d="M21 21l-5-5M8 11h6"/>"#,
+    "fit" => r#"<path d="M3 9V4h5M21 9V4h-5M3 15v5h5M21 15v5h-5"/>"#,
+    "zoom_sel" => r#"<path d="M7 4v16M17 4v16M2 12h5M17 12h5M10 9l-3 3 3 3M14 9l3 3-3 3"/>"#,
+    "check" => r#"<path d="M5 12l5 5L20 7"/>"#,
     "trash" => r#"<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>"#,
 }
 

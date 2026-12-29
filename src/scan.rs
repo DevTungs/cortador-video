@@ -143,6 +143,9 @@ pub fn run(g: &Gpus) -> Vec<Check> {
             let names: Vec<&str> = s.lines().filter_map(|l| l.trim().strip_prefix("deviceName")).map(|l| l.trim_start_matches([' ', '=']).trim()).collect();
             v.push(if names.is_empty() { ck(Level::Warn, "Vulkan sem dispositivos", "O driver Vulkan não listou nenhuma GPU.", None) }
                 else { ck(Level::Ok, "Vulkan", names.join(" · "), None) });
+            if let Some(e) = g.caps.iter().find(|c| c.backend == Backend::Vulkan && c.codec == Codec::H264).and_then(|c| c.err.clone()) {
+                v.push(ck(Level::Info, "Vulkan Video: sem codificação nesta GPU", format!("{e}\nO Vulkan serve para vídeo só em GPUs/drivers com a extensão VK_KHR_video_encode (ex.: RDNA3+ com Mesa recente, NVIDIA 550+)."), None));
+            }
         }
     }
 
